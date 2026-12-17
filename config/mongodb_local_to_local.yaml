@@ -1,0 +1,59 @@
+# Routine MongoDB local-to-local FULL migration profile.
+# Keep credentials in process environment variables, not in this file.
+
+source:
+  engine: mongodb
+  connection:
+    host: localhost
+    port: 27017
+    database: dmt_healthcare_qa_source
+    username: mongo_admin
+    password_secret: mongodb_local_source_pass
+    auth_source: admin
+    ssl: true
+    ssl_ca_cert: D:/MongoDB/TLS-phase11/ca.pem
+    connection_timeout: 10
+    connection_max_retries: 3
+    connection_retry_delay: 1
+
+target:
+  engine: mongodb
+  connection:
+    host: localhost
+    port: 27017
+    database: dmt_healthcare_qa_target
+    username: mongo_admin
+    password_secret: mongodb_local_target_pass
+    auth_source: admin
+    ssl: true
+    ssl_ca_cert: D:/MongoDB/TLS-phase11/ca.pem
+    connection_timeout: 10
+    connection_max_retries: 3
+    connection_retry_delay: 1
+
+secrets:
+  provider: env
+
+migration:
+  mode: full
+  batch_size: 1000 # bounded BSON document chunk and source cursor batch size
+  stop_on_error: true
+  # Optional business users/custom roles are disabled unless explicitly selected.
+  # Select exact names from a read-only SOURCE inventory; never add mongo_admin.
+  # User passwords below are needed only when creating missing TARGET users.
+  # Set them in the process environment as SECRET_<password_secret>.
+  # mongodb_security:
+  #   users:
+  #     - user: <exact SOURCE application user>
+  #       password_secret: mongodb_local_target_<app_user>_pass
+  #   roles:
+  #     - <exact SOURCE custom role>
+
+alerting:
+  notifier: none
+
+validation:
+  mode: count # Mongo-to-Mongo FULL also performs exact raw-BSON comparison
+
+logging:
+  level: INFO

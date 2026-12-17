@@ -7,14 +7,15 @@ Generates two shareable artifacts:
 """
 from __future__ import annotations
 
-import json
 import html
+import json
 import math
 import os
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from typing import Any
+from urllib.parse import quote
 
 
 def _platform_version() -> str:
@@ -56,6 +57,25 @@ _PHASE_META: list[tuple[str, str, str]] = [
     ("oracle_schema_replacement_verification", "Oracle Replacement Verification", "🔎"),
     ("validation",         "Validation",             "✅"),
 ]
+
+_MONGODB_PHASE_META: list[tuple[str, str, str]] = [
+    ("connect", "Connect", "🔌"),
+    ("mongodb_recovery", "MongoDB Recovery", "🔄"),
+    ("mongodb_preflight", "MongoDB Preflight", "🔎"),
+    ("full_target_sync", "MongoDB FULL Preparation", "🧹"),
+    ("data", "MongoDB Document Load", "📦"),
+    ("mongodb_metadata_sync", "MongoDB Indexes and Validators", "🗂"),
+    ("mongodb_view_sync", "MongoDB Views", "👁"),
+    ("mongodb_security_sync", "MongoDB Users and Roles", "🔐"),
+    ("mongodb_content_validation", "MongoDB BSON Validation", "✅"),
+]
+
+_MONGODB_RELATIONAL_PHASES = {
+    "extensions", "schemas", "custom_types", "create_sequences", "create_tables",
+    "create_partitions", "apply_constraints", "row_level_security", "views",
+    "materialized_views", "apply_sequence_ownership", "advance_sequences",
+    "functions", "synonyms", "triggers", "grants", "comments",
+}
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -139,7 +159,7 @@ def _svg_bar_chart(table_stats: dict[str, dict], max_width: int = 420) -> str:
         fail_w = int((fail / max_rows) * bar_max) if max_rows > 0 else 0
         bars += f"""
   <text x="{label_w - 8}" y="{y + bar_h//2 + 4}" text-anchor="end" font-size="11"
-        font-family="system-ui" fill="#9ca3af">{name[:18]}</text>
+        font-family="system-ui" fill="#9ca3af">{html.escape(name[:18])}</text>
   <rect x="{label_w}" y="{y}" width="{success_w}" height="{bar_h}" rx="4" fill="#10b981" opacity="0.85"/>
   <rect x="{label_w + success_w}" y="{y}" width="{fail_w}" height="{bar_h}" rx="4" fill="#ef4444" opacity="0.85"/>
   <text x="{label_w + success_w + fail_w + 6}" y="{y + bar_h//2 + 4}" font-size="10"
@@ -188,11 +208,14 @@ class ReportBuilder:
         start_time: float,
         end_time: float,
         manifest: dict[str, Any] | None = None,
+        audit_log_path: str | None = None,
     ) -> None:
         self._result = result
         self._start_time = start_time
         self._end_time = end_time
         self._manifest = manifest
+        self._audit_log_path = audit_log_path
+        self._output_directory = "reports"
 
     def _duration(self) -> float:
         return round(self._end_time - self._start_time, 2)
@@ -208,6 +231,14 @@ class ReportBuilder:
         top_error = self._result.get("error") or self._result.get("cdc_error")
         if top_error and not errors:
             errors = [str(top_error)]
+        phases = self._result.get("phases", {})
+        if isinstance(phases, dict) and (
+            "mongodb_preflight" in phases or "mongodb_recovery" in phases
+        ):
+            phases = {
+                key: value for key, value in phases.items()
+                if key not in _MONGODB_RELATIONAL_PHASES
+            }
         report = {
             "report_version": "2.0",
             "platform_version": _platform_version(),
@@ -217,7 +248,7 @@ class ReportBuilder:
             "completed_at": self._ts(self._end_time),
             "duration_seconds": self._duration(),
             "status": self._result.get("status"),
-            "phases": self._result.get("phases", {}),
+            "phases": phases,
             "error": top_error or ("; ".join(str(error) for error in errors) or None),
             "errors": errors,
         }
@@ -232,7 +263,7 @@ class ReportBuilder:
         if not items:
             return ""
         rows = "".join(
-            f'<tr><td class="td-table">{k}</td><td class="td-num">{v}</td></tr>' for k, v in items
+            f'<tr><td class="td-table">{html.escape(str(k))}</td><td class="td-num">{html.escape(str(v))}</td></tr>' for k, v in items
         )
         return f"""<section class="section">
         <h2 class="section-title">{icon} {title}</h2>
@@ -370,7 +401,7 @@ class ReportBuilder:
             if match:
                 matched += 1
             rows_val += f"""<tr>
-          <td class="td-table">{obj}</td>
+          <td class="td-table">{html.escape(obj)}</td>
           <td class="td-num">{src_c}</td>
           <td class="td-num">{tgt_c}</td>
           <td><span class="badge-small {'badge-success' if match else 'badge-error'}">{'MATCH' if match else 'MISMATCH'}</span></td>
@@ -391,20 +422,110 @@ class ReportBuilder:
             return ""
         lines = []
         if isinstance(fts, dict):
-            lines.append(f"<div>Strategy: {fts.get('strategy', '—')}</div>")
-            lines.append(f"<div>Status: <span class='badge-{'success' if fts.get('status')=='success' else 'error'}'>{fts.get('status', '—')}</span></div>")
+            lines.append(f"<div>Strategy: {html.escape(str(fts.get('strategy', '—')))}</div>")
+            status = str(fts.get("status", "—"))
+            lines.append(f"<div>Status: <span class='badge-{'success' if status=='success' else 'error'}'>{html.escape(status)}</span></div>")
             cleared = fts.get("cleared")
             if cleared is not None:
                 lines.append(f"<div>Cleared objects: {len(cleared) if isinstance(cleared, list) else cleared}</div>")
+            if "collections_discovered" in fts:
+                lines.append(f"<div>Collections discovered: {len(fts['collections_discovered'])}</div>")
+            if "created" in fts:
+                lines.append(f"<div>Collections created: {len(fts['created'])}</div>")
+            if "managed_collections_cleared" in fts:
+                lines.append(f"<div>Managed collections cleared: {len(fts['managed_collections_cleared'])}</div>")
+            if "documents_removed" in fts:
+                lines.append(f"<div>Documents removed: {fts['documents_removed']}</div>")
+            for key, label in (
+                ("documents_attempted", "Documents attempted"),
+                ("documents_loaded", "Documents acknowledged by TARGET (inserted or matched)"),
+                ("documents_failed", "Documents failed"),
+                ("documents_uncertain", "Documents with uncertain outcomes"),
+                ("batches_processed", "Batches processed"),
+            ):
+                if key in fts:
+                    lines.append(f"<div>{label}: {fts[key]}</div>")
+            if fts.get("retry_attempts"):
+                lines.append(f"<div>Retry attempts: {html.escape(str(fts['retry_attempts']))}</div>")
+            metadata = fts.get("metadata")
+            if isinstance(metadata, dict):
+                lines.append(
+                    f"<div>Metadata synchronization: {html.escape(str(metadata.get('status', 'pending')))}</div>"
+                )
+                lines.append(
+                    f"<div>Indexes created: {len(metadata.get('indexes_created_after_load', []))}; "
+                    f"managed indexes removed: {len(metadata.get('indexes_removed_before_load', []))}; "
+                    f"validators applied: {len(metadata.get('validators_applied', []))}</div>"
+                )
+                if metadata.get("ttl_validation_limited"):
+                    lines.append(
+                        "<div>TTL indexes present: background expiration may affect exact document-count validation.</div>"
+                    )
+                if metadata.get("failed_operations"):
+                    lines.append(
+                        f"<div>Metadata failures: {len(metadata['failed_operations'])}</div>"
+                    )
+            views = fts.get("views")
+            if isinstance(views, dict):
+                lines.append(
+                    f"<div>MongoDB views: {html.escape(str(views.get('status', 'pending')))}; "
+                    f"{len(views.get('created', []))} created; {len(views.get('updated', []))} updated; "
+                    f"{len(views.get('unchanged', []))} unchanged; {len(views.get('removed', []))} removed; "
+                    f"{len(views.get('preserved', []))} independent preserved; "
+                    f"{len(views.get('failed', []))} failed</div>"
+                )
+                if views.get("failed"):
+                    lines.append(f"<div>View failures: {len(views['failed'])}</div>")
+            if "obsolete_managed_collections_removed" in fts:
+                lines.append(f"<div>Obsolete managed collections removed: {len(fts['obsolete_managed_collections_removed'])}</div>")
+            if "independent_collections_preserved" in fts:
+                lines.append(f"<div>Independent collections preserved: {len(fts['independent_collections_preserved'])}</div>")
+            if fts.get("failed_operations"):
+                lines.append(f"<div>Failed operations: {len(fts['failed_operations'])}</div>")
+            if fts.get("partial_target_state") not in (None, "none"):
+                lines.append(f"<div>Partial TARGET state: {html.escape(str(fts['partial_target_state']))}</div>")
             if fts.get("reason"):
-                lines.append(f"<div>Reason: {fts['reason']}</div>")
+                lines.append(f"<div>Reason: {html.escape(str(fts['reason']))}</div>")
         if isinstance(data, dict):
-            lines.append(f"<div>Data load status: {data.get('status', '—')}</div>")
-            lines.append(f"<div>Total source rows: {data.get('total_rows', '—')}</div>")
-            lines.append(f"<div>Loaded rows: {data.get('success', '—')}</div>")
-            lines.append(f"<div>Failed rows: {data.get('failure', '—')}</div>")
-        detail = "".join(f"<div style='margin:0.25rem 0'>{l}</div>" for l in lines)
-        return self._detail_section("FULL Replacement Status", "📦", detail)
+            if "mongodb_preflight" in phases or "mongodb_recovery" in phases:
+                lines.append(f"<div>Document load status: {data.get('status', '—')}</div>")
+                lines.append(f"<div>SOURCE BSON documents read: {data.get('documents_read', 0)}</div>")
+                lines.append(f"<div>Documents acknowledged by TARGET: {data.get('success', '—')}</div>")
+                lines.append(f"<div>Failed document operations: {data.get('failure', '—')}</div>")
+            else:
+                lines.append(f"<div>Data load status: {data.get('status', '—')}</div>")
+                lines.append(f"<div>Total source rows: {data.get('total_rows', '—')}</div>")
+                lines.append(f"<div>Loaded rows: {data.get('success', '—')}</div>")
+                lines.append(f"<div>Failed rows: {data.get('failure', '—')}</div>")
+        bson_validation = phases.get("mongodb_content_validation")
+        if isinstance(bson_validation, dict):
+            for collection, counts in bson_validation.get("collections", {}).items():
+                lines.append(
+                    f"<div>BSON validation {html.escape(str(collection))}: "
+                    f"{counts.get('source_documents_read', 0)} SOURCE physical reads, "
+                    f"{counts.get('target_documents_read', 0)} TARGET physical reads; "
+                    f"{counts.get('source_unique_documents', 0)} unique SOURCE documents, "
+                    f"{counts.get('target_unique_documents', 0)} unique TARGET documents</div>"
+                )
+        if phases.get("target_modifications") is not None:
+            label = "TARGET modifications" if "mongodb_preflight" in phases else "Target modifications"
+            lines.append(
+                f"<div>{label}: {html.escape(str(phases['target_modifications']))}</div>"
+            )
+        detail = "".join(f"<div style='margin:0.25rem 0'>{line}</div>" for line in lines)
+        title = "MongoDB FULL Synchronization Status" if "mongodb_preflight" in phases else "FULL Replacement Status"
+        return self._detail_section(title, "📦", detail)
+
+    def _mongodb_security_section(self, phases: dict[str, Any]) -> str:
+        security = phases.get("mongodb_security_sync")
+        if security is None:
+            security = phases.get("mongodb_preflight", {}).get("security")
+        if not isinstance(security, dict):
+            return ""
+        return self._detail_section(
+            "MongoDB Users, Roles & Privileges", "🔐",
+            "<pre>" + html.escape(json.dumps(security, indent=2, default=str)) + "</pre>",
+        )
 
     def _skipped_section(self, phases: dict[str, Any]) -> str:
         entries: list[tuple[str, str]] = []
@@ -430,6 +551,7 @@ class ReportBuilder:
         status = data.get("status") or "unknown"
         phases = data.get("phases", {})
         mode = data.get("mode", "full")
+        is_mongodb = "mongodb_preflight" in phases or "mongodb_recovery" in phases
         run_id = data.get("run_id", "—")
         duration = _fmt_duration(self._duration())
 
@@ -439,8 +561,11 @@ class ReportBuilder:
         total_src = total_suc = total_fail = 0
         data_table_outcomes = phases.get("data", {}).get("tables", {})
         for obj in objects:
-            od = phases.get(obj, {})
+            stats = phases.get("mongodb_objects", phases) if "mongodb_preflight" in phases else phases
+            od = stats.get(obj, {})
             src = od.get("source_rows", od.get("initial_sync_rows", 0)) or 0
+            if is_mongodb:
+                src = od.get("documents_read", 0) or 0
             suc = od.get("success", 0) or 0
             fail = od.get("failure", 0) or 0
             outcome = data_table_outcomes.get(obj, {})
@@ -466,6 +591,32 @@ class ReportBuilder:
         triggers_count = _count_phase(phases.get("triggers"))
         grants_count = _count_phase(phases.get("grants"))
 
+        mongo_data = phases.get("data", {}) if is_mongodb else {}
+        mongo_sync = phases.get("full_target_sync", {}) if is_mongodb else {}
+        mongo_views = phases.get("mongodb_view_sync", {}) if is_mongodb else {}
+        mongo_source_inventory = (
+            phases.get("mongodb_preflight", {}).get("endpoints", {})
+            .get("source", {}).get("inventory", {})
+            if is_mongodb else {}
+        )
+        mongo_document_reads = (
+            int(mongo_data.get("documents_read", 0)) if isinstance(mongo_data, dict) else 0
+        )
+        mongo_collection_count = (
+            len(mongo_sync.get("collections_discovered", []))
+            if isinstance(mongo_sync, dict) and "collections_discovered" in mongo_sync
+            else sum(
+                item.get("kind") not in {"system", "view"}
+                for item in mongo_source_inventory.values()
+                if isinstance(item, dict)
+            )
+        )
+        mongo_view_count = (
+            sum(len(mongo_views.get(key, [])) for key in
+                ("created", "updated", "unchanged", "removed", "preserved"))
+            if isinstance(mongo_views, dict) else 0
+        )
+
         success_rate = f"{int(total_suc / total_src * 100)}%" if total_src > 0 else "—"
 
         # ---- Status badge ----
@@ -478,7 +629,17 @@ class ReportBuilder:
 
         # ---- Phase timeline rows ----
         timeline_rows = ""
-        for key, label, icon in _PHASE_META:
+        is_mongodb_report = "mongodb_preflight" in phases or "mongodb_recovery" in phases
+        if is_mongodb_report:
+            # Recovery is an operation-specific phase, not a normal FULL stage.
+            # Keep it in the timeline only when this run actually performed it.
+            timeline_phase_registry = [
+                phase for phase in _MONGODB_PHASE_META
+                if phase[0] != "mongodb_recovery" or "mongodb_recovery" in phases
+            ]
+        else:
+            timeline_phase_registry = _PHASE_META
+        for key, label, icon in timeline_phase_registry:
             phase_val = phases.get(key)
             if phase_val is None:
                 row_status, row_class = "skipped", "phase-skip"
@@ -489,6 +650,11 @@ class ReportBuilder:
                 or phase_val.get("error")
             ):
                 row_status, row_class = "error", "phase-error"
+            elif isinstance(phase_val, dict) and str(phase_val.get("status", "")).lower() in {
+                "uncertain", "unsupported", "skipped", "blocked"
+            }:
+                row_status = str(phase_val.get("status")).lower()
+                row_class = "phase-warn"
             else:
                 row_status, row_class = "success", "phase-success"
 
@@ -539,11 +705,13 @@ class ReportBuilder:
         </tr>"""
 
         if not data_rows:
-            data_rows = '<tr><td colspan="8" style="text-align:center;color:#4b5563">No table data</td></tr>'
+            empty_label = "No collection data" if is_mongodb else "No table data"
+            data_rows = f'<tr><td colspan="8" style="text-align:center;color:#4b5563">{empty_label}</td></tr>'
 
         # ---- Validation ----
         validation = phases.get("validation", {})
         val_html = ""
+        validation_object_label = "Collection" if is_mongodb else "Table"
         if validation and isinstance(validation, dict):
             checks = validation.get("checks", {})
             v_mode = validation.get("mode", "")
@@ -553,18 +721,24 @@ class ReportBuilder:
                 src_c = check.get("source_count", "—")
                 tgt_c = check.get("target_count", "—")
                 rows_val += f"""<tr>
-          <td class="td-table">{obj}</td>
+          <td class="td-table">{html.escape(obj)}</td>
           <td class="td-num">{src_c}</td>
           <td class="td-num">{tgt_c}</td>
           <td><span class="badge-small {'badge-success' if match else 'badge-error'}">{'MATCH' if match else 'MISMATCH'}</span></td>
         </tr>"""
             val_html = f"""<section class="section">
         <h2 class="section-title">✅ Validation <span class="section-sub">({v_mode})</span></h2>
-        <table class="data-table"><thead><tr><th>Table</th><th>Source</th><th>Target</th><th>Result</th></tr></thead>
+        <table class="data-table"><thead><tr><th>{validation_object_label}</th><th>Source</th><th>Target</th><th>Result</th></tr></thead>
         <tbody>{rows_val or '<tr><td colspan=4 style="text-align:center;color:#4b5563">No validation data</td></tr>'}</tbody></table>
       </section>"""
 
         # ---- Errors ----
+        preflight_html = ""
+        if mongo_report := phases.get("mongodb_preflight"):
+            preflight_html = self._detail_section(
+                "MongoDB preflight and capabilities", "",
+                "<pre>" + html.escape(json.dumps(mongo_report, indent=2)) + "</pre>",
+            )
         error_html = ""
         errors = data.get("errors", []) or []
         failures = phases.get("object_failures", []) or []
@@ -607,10 +781,35 @@ class ReportBuilder:
         # ---- Charts ----
         donut = _svg_donut(total_suc, total_fail, total_src)
         bar_chart = _svg_bar_chart(table_stats)
+        if is_mongodb:
+            summary_cards = f"""<div class="summary-card green"><div class="card-icon">🗂</div><div class="card-label">Collections discovered</div><div class="card-value">{mongo_collection_count}</div></div>
+    <div class="summary-card blue"><div class="card-icon">📦</div><div class="card-label">SOURCE BSON documents read</div><div class="card-value">{_fmt_rows(mongo_document_reads)}</div></div>
+    <div class="summary-card purple"><div class="card-icon">✅</div><div class="card-label">Documents acknowledged by TARGET</div><div class="card-value">{_fmt_rows(total_suc)}</div></div>
+    <div class="summary-card amber"><div class="card-icon">👁</div><div class="card-label">MongoDB views synchronized</div><div class="card-value">{mongo_view_count}</div></div>
+    <div class="summary-card amber"><div class="card-icon">⏱</div><div class="card-label">Duration</div><div class="card-value" style="font-size:1.5rem">{duration}</div></div>
+    <div class="summary-card purple"><div class="card-icon">📈</div><div class="card-label">Document acknowledgement rate</div><div class="card-value">{success_rate}</div></div>"""
+        else:
+            summary_cards = f"""<div class="summary-card green"><div class="card-icon">📋</div><div class="card-label">Tables Migrated</div><div class="card-value">{len(objects)}</div></div>
+    <div class="summary-card blue"><div class="card-icon">📦</div><div class="card-label">Total Rows</div><div class="card-value">{_fmt_rows(total_src)}</div></div>
+    <div class="summary-card purple"><div class="card-icon">✅</div><div class="card-label">Success Rate</div><div class="card-value">{success_rate}</div></div>
+    <div class="summary-card amber"><div class="card-icon">⏱</div><div class="card-label">Duration</div><div class="card-value" style="font-size:1.5rem">{duration}</div></div>
+    <div class="summary-card blue"><div class="card-icon">📐</div><div class="card-label">Schemas</div><div class="card-value">{schemas_count}</div></div>
+    <div class="summary-card green"><div class="card-icon">🔷</div><div class="card-label">Custom Types</div><div class="card-value">{custom_types_count}</div></div>
+    <div class="summary-card purple"><div class="card-icon">👁</div><div class="card-label">Views</div><div class="card-value">{views_count}</div></div>
+    <div class="summary-card amber"><div class="card-icon">📸</div><div class="card-label">MQTs</div><div class="card-value">{mqts_count}</div></div>
+    <div class="summary-card blue"><div class="card-icon">🔢</div><div class="card-label">Sequences</div><div class="card-value">{sequences_count}</div></div>
+    <div class="summary-card purple"><div class="card-icon">⚙</div><div class="card-label">Functions/Procs</div><div class="card-value">{functions_count}</div></div>
+    <div class="summary-card amber"><div class="card-icon">⚡</div><div class="card-label">Triggers</div><div class="card-value">{triggers_count}</div></div>
+    <div class="summary-card green"><div class="card-icon">🛡</div><div class="card-label">Grants</div><div class="card-value">{grants_count}</div></div>"""
 
         # ---- Phase accordion details ----
         accordion_items = ""
-        for key, label, icon in _PHASE_META:
+        phase_registry = (
+            _MONGODB_PHASE_META
+            if "mongodb_preflight" in phases or "mongodb_recovery" in phases
+            else _PHASE_META
+        )
+        for key, label, icon in phase_registry:
             val = phases.get(key)
             if val is None:
                 continue
@@ -758,109 +957,52 @@ class ReportBuilder:
 <div class="container">
 
   <!-- Summary Cards -->
-  <div class="summary-grid">
-    <div class="summary-card green">
-      <div class="card-icon">📋</div>
-      <div class="card-label">Tables Migrated</div>
-      <div class="card-value">{len(objects)}</div>
-    </div>
-    <div class="summary-card blue">
-      <div class="card-icon">📦</div>
-      <div class="card-label">Total Rows</div>
-      <div class="card-value">{_fmt_rows(total_src)}</div>
-    </div>
-    <div class="summary-card purple">
-      <div class="card-icon">✅</div>
-      <div class="card-label">Success Rate</div>
-      <div class="card-value">{success_rate}</div>
-    </div>
-    <div class="summary-card amber">
-      <div class="card-icon">⏱</div>
-      <div class="card-label">Duration</div>
-      <div class="card-value" style="font-size:1.5rem">{duration}</div>
-    </div>
-    <div class="summary-card blue">
-      <div class="card-icon">📐</div>
-      <div class="card-label">Schemas</div>
-      <div class="card-value">{schemas_count}</div>
-    </div>
-    <div class="summary-card green">
-      <div class="card-icon">🔷</div>
-      <div class="card-label">Custom Types</div>
-      <div class="card-value">{custom_types_count}</div>
-    </div>
-    <div class="summary-card purple">
-      <div class="card-icon">👁</div>
-      <div class="card-label">Views</div>
-      <div class="card-value">{views_count}</div>
-    </div>
-    <div class="summary-card amber">
-      <div class="card-icon">📸</div>
-      <div class="card-label">MQTs</div>
-      <div class="card-value">{mqts_count}</div>
-    </div>
-    <div class="summary-card blue">
-      <div class="card-icon">🔢</div>
-      <div class="card-label">Sequences</div>
-      <div class="card-value">{sequences_count}</div>
-    </div>
-    <div class="summary-card purple">
-      <div class="card-icon">⚙</div>
-      <div class="card-label">Functions/Procs</div>
-      <div class="card-value">{functions_count}</div>
-    </div>
-    <div class="summary-card amber">
-      <div class="card-icon">⚡</div>
-      <div class="card-label">Triggers</div>
-      <div class="card-value">{triggers_count}</div>
-    </div>
-    <div class="summary-card green">
-      <div class="card-icon">🛡</div>
-      <div class="card-label">Grants</div>
-      <div class="card-value">{grants_count}</div>
-    </div>
+  <div class="summary-grid">{summary_cards}
   </div>
 
   <!-- Charts -->
-  {'<section class="section"><h2 class="section-title">📊 Migration Overview</h2><div class="charts-grid"><div><div class="chart-label">Success Ratio</div>' + donut + '<div class="donut-legend"><div class="legend-item"><div class="legend-dot" style="background:#10b981"></div><span>Migrated: ' + _fmt_rows(total_suc) + '</span></div><div class="legend-item"><div class="legend-dot" style="background:#ef4444"></div><span>Failed: ' + str(total_fail) + '</span></div></div></div><div><div class="chart-label">Rows Per Table</div>' + bar_chart + '</div></div></section>' if table_stats else ''}
+  {'<section class="section"><h2 class="section-title">📊 Migration Overview</h2><div class="charts-grid"><div><div class="chart-label">Success Ratio</div>' + donut + '<div class="donut-legend"><div class="legend-item"><div class="legend-dot" style="background:#10b981"></div><span>Migrated: ' + _fmt_rows(total_suc) + '</span></div><div class="legend-item"><div class="legend-dot" style="background:#ef4444"></div><span>Failed: ' + str(total_fail) + '</span></div></div></div><div><div class="chart-label">' + ('Documents per Collection' if is_mongodb else 'Rows Per Table') + '</div>' + bar_chart + '</div></div></section>' if table_stats else ''}
 
   <!-- Phase Timeline -->
   <section class="section">
-    <h2 class="section-title">🗓 Migration Timeline <span class="section-sub">({len(_PHASE_META)} phases)</span></h2>
+    <h2 class="section-title">🗓 Migration Timeline <span class="section-sub">({len(timeline_phase_registry)} phases)</span></h2>
     <div class="phase-timeline">{timeline_rows}
     </div>
   </section>
 
   <!-- Data Migration Table -->
-  {'<section class="section"><h2 class="section-title">📦 Data Migration <span class="section-sub">(' + str(len(objects)) + ' tables)</span></h2><div style="overflow-x:auto"><table class="data-table"><thead><tr><th>Table</th><th style="text-align:right">Source Rows</th><th style="text-align:right">Migrated</th><th style="text-align:right">Failed</th><th>Rate</th><th style="text-align:right">%</th><th>Status</th><th>Reason</th></tr></thead><tbody>' + data_rows + '</tbody></table></div></section>' if table_stats else ''}
+  {'<section class="section"><h2 class="section-title">📦 ' + ('MongoDB Document Migration' if is_mongodb else 'Data Migration') + ' <span class="section-sub">(' + str(len(objects)) + (' collections' if is_mongodb else ' tables') + ')</span></h2><div style="overflow-x:auto"><table class="data-table"><thead><tr><th>' + ('Collection' if is_mongodb else 'Table') + '</th><th style="text-align:right">' + ('SOURCE documents read' if is_mongodb else 'Source Rows') + '</th><th style="text-align:right">' + ('TARGET acknowledged' if is_mongodb else 'Migrated') + '</th><th style="text-align:right">' + ('Failed operations' if is_mongodb else 'Failed') + '</th><th>Rate</th><th style="text-align:right">%</th><th>Status</th><th>Reason</th></tr></thead><tbody>' + data_rows + '</tbody></table></div></section>' if table_stats or is_mongodb else ''}
 
   <!-- Validation -->
   {val_html}
 
   <!-- Schemas & Custom Types -->
-  {self._schemas_section(phases)}
-  {self._custom_types_section(phases)}
+  {'' if is_mongodb else self._schemas_section(phases)}
+  {'' if is_mongodb else self._custom_types_section(phases)}
 
   <!-- Views, MQTs & Aliases -->
-  {self._views_mqts_aliases_section(phases)}
+  {'' if is_mongodb else self._views_mqts_aliases_section(phases)}
 
   <!-- Sequences & Identity Columns -->
-  {self._sequences_section(phases)}
+  {'' if is_mongodb else self._sequences_section(phases)}
 
   <!-- Indexes, PKs, FKs & Constraints -->
-  {self._constraints_section(phases)}
+  {'' if is_mongodb else self._constraints_section(phases)}
 
   <!-- Partitioned Tables -->
-  {self._partitions_section(phases)}
+  {'' if is_mongodb else self._partitions_section(phases)}
 
   <!-- Functions, Procedures & Triggers -->
-  {self._routines_triggers_section(phases)}
+  {'' if is_mongodb else self._routines_triggers_section(phases)}
 
   <!-- Grants -->
-  {self._grants_section(phases)}
+  {'' if is_mongodb else self._grants_section(phases)}
 
   <!-- FULL Replacement Status -->
   {self._full_sync_section(phases)}
+
+  <!-- MongoDB Security -->
+  {self._mongodb_security_section(phases)}
 
   <!-- Skipped / Unsupported Operations -->
   {self._skipped_section(phases)}
@@ -876,6 +1018,7 @@ class ReportBuilder:
 
   <!-- Errors -->
   {error_html}
+  {preflight_html}
 
 </div>
 
@@ -883,6 +1026,7 @@ class ReportBuilder:
 <footer>
   <div>Generated by <strong>Migration Platform</strong> &nbsp;•&nbsp; v{data.get('platform_version')} &nbsp;•&nbsp; {self._ts(self._end_time)} &nbsp;•&nbsp; Report v2.0</div>
   <div style="margin-top:0.5rem">Started: {data.get('started_at')} &nbsp;→&nbsp; Completed: {data.get('completed_at')}</div>
+  <div style="margin-top:0.5rem"><a href="{self._report_link(run_id, 'json')}">JSON report</a> &nbsp;•&nbsp; <a href="{self._audit_link(run_id)}">Audit log</a></div>
 </footer>
 
 </body>
@@ -892,6 +1036,7 @@ class ReportBuilder:
     # Save
     # ------------------------------------------------------------------
     def save(self, directory: str = "reports") -> tuple[str, str]:
+        self._output_directory = directory
         os.makedirs(directory, exist_ok=True)
         run_id = self._result.get("run_id", "unknown")
         html_path = os.path.join(directory, f"{run_id}.html")
@@ -904,3 +1049,17 @@ class ReportBuilder:
             json.dump(self.build_json(), f, indent=2, default=str)
 
         return html_path, json_path
+
+    def _report_link(self, run_id: Any, extension: str) -> str:
+        return quote(f"{run_id}.{extension}", safe="-._~")
+
+    def _audit_link(self, run_id: Any) -> str:
+        audit_path = self._audit_log_path or os.path.join("logs", f"{run_id}.jsonl")
+        if not os.path.isabs(audit_path):
+            audit_path = os.path.abspath(audit_path)
+        report_dir = os.path.abspath(self._output_directory)
+        try:
+            relative_path = os.path.relpath(audit_path, report_dir)
+        except ValueError:
+            relative_path = audit_path
+        return quote(relative_path.replace(os.sep, "/"), safe="/-._~:")

@@ -89,7 +89,48 @@
 - **Container smoke test:** Running container with no args triggers entrypoint smoke test (imports, version, package versions) — useful to validate image build/runtime packages.
 - **Post-migration validation:** Independently validate target row counts and required objects. For acceptance, use validation matrix and check phases as documented.
 
+### MongoDB FULL ownership and partial state
+
+- An ownership conflict, missing/corrupt ledger, or collection UUID mismatch blocks before managed collection clearing. Do not adopt or delete the conflicting collection; inspect the MongoDB FULL [runbook](../mongodb/MONGODB_FULL_MIGRATION.md).
+- `PENDING_CLEAR`, `PENDING_LOAD`, `PENDING_DROP` or `FAILED` records describe an interrupted/retryable operation. Confirm the previous process has stopped and application writes/competing DDL are paused, then rerun the same FULL configuration so identity and UUID evidence are checked again.
+- An active or uncertain ownership lock is never auto-cleared. Review the JSON report, audit log, target collection UUIDs and ledger state before operator-directed recovery.
+- Before upgrading legacy standalone ownership, registration must verify its old SOURCE UUID anchor or another recorded collection UUID. If that legacy evidence is already lost, registration blocks for review. Once registration succeeds, SOURCE application collections are no longer database identity anchors.
+- FULL reports include collections discovered/created, managed collections cleared, documents removed, obsolete managed collections removed, independent collections preserved, failed operations and partial TARGET state.
+- BSON read/encoding errors identify the collection and operation without logging document contents. A document rejected by BSON encoding or MongoDB's document-size limit is a definite failed write; network/write-concern ambiguity is reported as uncertain. Check `documents_failed`, `documents_uncertain`, and `batches_processed` in the report. After the previous process stops and the application-write pause is restored, rerun FULL to retry from SOURCE.
+- The MongoDB `bson_preservation` capability uses raw BSON replacements, not count-only validation. See the [MongoDB FULL runbook](../mongodb/MONGODB_FULL_MIGRATION.md) for document behavior and limits.
+- MongoDB metadata preflight blocks unsupported index types/options, same-name untracked index conflicts, validator conflicts, and immutable collection option mismatches before clearing. Reconcile the metadata manually and rerun; the migrator does not overwrite independent indexes or drop/recreate collections.
+- A MongoDB metadata operation failure is retained in `full_target_sync.metadata.failed_operations`; inspect the collection, operation and ownership journal before rerunning. A pending index/validator intent is resumed only when current metadata matches its recorded before/after definition.
+- Required MongoDB target permissions are plan-specific. Index changes may need `createIndex`/`dropIndex`, validator changes need `collMod`, and existing target validation rules that could block load require `bypassDocumentValidation`. Preflight reports missing actions before application data is cleared.
+- For validator migrations, review `source_documents_violating_validator`. Such source documents are copied with the migration-scoped bypass and remain present; the final validator definition still matches SOURCE. TTL index background expiration can affect document counts during migration; reports flag this limitation.
+- MongoDB view definitions are discovered separately from collections and are not document-copied. If preflight reports a missing/circular dependency, incompatible collation, older/unknown TARGET version, or an untracked same-name view, resolve the definition or namespace conflict before retrying. `full_target_sync.views` reports view operations and partial state; inspect the ownership ledger before manually repairing a `PENDING_*` view.
+- MongoDB views have no collection UUID. A view that no longer matches its recorded definition is blocked because independent replacement cannot be ruled out. An identical drop-and-recreate cannot be distinguished from the migration-managed view; pause competing DDL and review this limitation before FULL.
+- MongoDB FULL requires explicit internal identity registration. An empty SOURCE is supported after registration. Missing/corrupted identity, changed collection UUIDs, peer-binding conflicts or missing ownership evidence block before application writes. Use `python -m migration_platform --config "$mongoConfig" --mongodb-register-identity` only for authorized onboarding; it never force-resets prior bindings. Interrupted registration leaves PENDING evidence or an ACTIVE lock for operator review. Restore verified evidence through an approved recovery procedure; do not delete metadata to bypass checks. See the [registration runbook](../mongodb/MONGODB_FULL_MIGRATION.md#legacy-ownership-and-registration-recovery).
+- Native MongoDB is FULL-only in this implementation. MongoDB-involving CDC modes are rejected. Migration into native MongoDB from another engine is also blocked by the current ownership identity guard and is outside the approved MongoDB-to-MongoDB FULL scope; it requires a separately approved compatibility decision.
+- Exact physical deployment clones that retain replica-set and collection UUID evidence, and identical external recreation of a view or custom role, cannot be distinguished using available MongoDB-native identity evidence. Treat these cases as endpoint/DDL ambiguity and stop for operator review.
+- If security deletion is blocked, retain the configured allowlist entry and inspect the run's preflight conflicts, permissions, TARGET dependencies, identity binding and ownership journal. Only a complete SOURCE inventory proving absence plus the still-configured selection can authorize deletion. Omitted names do not delete. Verify `viewUser`/`viewRole` and applicable `dropUser`/`dropRole` actions on TARGET and verified TLS. Never retry an ambiguous role deletion by clearing its journal; a pending/uncertain existing role needs operator review. Confirm application writes, DDL and administrative security changes were paused before retrying. Reports identify deleted, preserved, conflicting, failed and uncertain principals and partial TARGET state.
+
 ## 9. Platform Limitations vs Environment Problems
+
+### MongoDB FULL failed or validation is uncertain
+
+Read the final terminal phase/object diagnostic and open the same run ID's JSON
+and HTML reports plus its JSONL audit log. A MongoDB content validation
+`failed` result means an inventory or BSON mismatch; `uncertain` commonly means
+TTL expiration could have changed a collection during the scan. Confirm that
+application writes and competing DDL were paused. Do not interpret equal
+document counts as content validation.
+
+For a partial TARGET, correct the underlying endpoint, permission, metadata,
+view, security or document issue. For an UNCERTAIN lock, run the read-only
+`--mongodb-recovery inspect --mongodb-recovery-run-id <failed-run-id>` command
+described in `docs/mongodb/MONGODB_FULL_MIGRATION.md`. If inspection is
+recoverable, a named operator can approve the digest-bound lock transition
+using `--mongodb-recovery apply`; otherwise retain all evidence and stop.
+Never adopt a same-name collection or edit/delete ownership records to bypass a
+conflict. Recovery does not roll back the whole FULL migration; the subsequent
+FULL retry performs its normal preflight before application data changes.
+For the deferred acceptance procedure and isolated scratch-database setup, see
+`docs/mongodb/MONGODB_E2E_TESTING.md`.
 
 | Type | Examples | Action |
 |------|----------|--------|

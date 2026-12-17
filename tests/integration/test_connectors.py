@@ -145,16 +145,10 @@ class TestMongoFullMigration:
             assert result.failure_count == 0
             assert result.success_count == count
 
-    def test_cdc_checkpoint_accepts_apply_result(self):
+    def test_cdc_is_explicitly_disabled(self):
         cdc = MongoCDCEngine(self.source_config)
-        cdc.connect()
-        cdc.start()
-
-        events = cdc.poll_changes()
-        if events:
-            apply_result = cdc.apply(events)
-            cdc.checkpoint(apply_result)
-            assert apply_result.last_checkpoint is not None or apply_result.success_count == 0
+        with pytest.raises(RuntimeError, match="FULL migration only"):
+            cdc.connect()
 
 
 @pytest.mark.integration

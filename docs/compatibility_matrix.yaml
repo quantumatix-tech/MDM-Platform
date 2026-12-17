@@ -1,6 +1,6 @@
 compatibility_matrix:
   application_version: 0.5.0
-  recorded_at: '2026-10-06'
+  recorded_at: '2026-12-17'
   recorded_by: migration-platform-team
   entries:
   - engine: cosmosdb
@@ -43,18 +43,17 @@ compatibility_matrix:
       mongo:7.0 for CI only
     known_limitations: ''
   - engine: mongodb
-    source_version: '7.0'
-    target_version: '7.0'
+    source_version: '9.0.8'
+    target_version: '9.0.8'
     source_deployment: local
     target_deployment: local
     flow: local_to_local
-    driver_version: 4.18.2
-    python_version: '3.11'
-    status: UNVERIFIED
-    validation_level: none
-    evidence: No MongoDB E2E run recorded in repository; docker-compose.test.yml uses
-      mongo:7.0 for CI only
-    known_limitations: ''
+    driver_version: 4.15.4
+    python_version: '3.13.4'
+    status: TESTED
+    validation_level: e2e
+    evidence: docs/mongodb/MONGODB_E2E_TESTING.md - run fc2e2389c569443b888616876d92d6a0; 6 collections, 8 documents, exact BSON equality, zero failures; application package 0.5.0
+    known_limitations: Live evidence covers local-to-local MongoDB FULL only; cloud and cross-engine flows are unverified and CDC/incremental are unsupported.
   - engine: mssql
     source_version: '2016'
     target_version: '2016'
@@ -255,9 +254,10 @@ compatibility_matrix:
     mssql: TESTED flows use 2022-latest container; 2016 UNVERIFIED (CREATE OR ALTER
       syntax requires SP1+); exact versions not recorded in audits
     mysql: local-to-local TESTED on 8.0 (7 tables, 33 rows, 100% success); local-to-cloud, cloud-to-local, cloud-to-cloud SUPPORTED (previously verified; historical E2E evidence not currently recorded)
-    mongodb_cosmosdb: UNVERIFIED (no recorded E2E runs)
+    mongodb: local-to-local FULL TESTED on MongoDB 9.0.8 / PyMongo 4.15.4; cloud flows UNVERIFIED; CDC and incremental modes UNSUPPORTED
+    mongodb_cosmosdb: UNVERIFIED (no recorded live E2E run)
   runtime:
-    recorded_at: '2026-10-08'
+    recorded_at: '2026-12-17'
     recorded_by: migration-platform-team
     source: docker/Dockerfile (python:3.11.9-slim) + pyproject.toml
     components:
@@ -282,10 +282,10 @@ compatibility_matrix:
       evidence: MySQL connector driver; MySQL E2E acceptance flow completed successfully (7 tables, 33 rows, 100%); runtime_manifest detects it
       notes: Declared in pyproject.toml
     - component: pymongo
-      version: '4.18.2'
-      status: SUPPORTED
-      evidence: Declared in pyproject.toml; installed and imports correctly in Docker image; MongoDB/CosmosDB flows are UNVERIFIED (no recorded E2E runs)
-      notes: Driver present but no live MongoDB migration executed
+      version: '4.15.4'
+      status: TESTED
+      evidence: MongoDB 9.0.8 local-to-local FULL acceptance run fc2e2389c569443b888616876d92d6a0 completed with exact BSON validation; declared in pyproject.toml
+      notes: Version tested on Python 3.13.4; MongoDB cloud deployment flows remain unverified.
     - component: cryptography
       version: '50.0.2'
       status: SUPPORTED

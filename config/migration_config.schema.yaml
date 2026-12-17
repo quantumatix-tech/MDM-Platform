@@ -15,16 +15,21 @@ source:
     database: { type: string }
     username: { type: string }
     password_secret: { type: string }
+    auth_source:
+      type: string
+      optional: true
+      description: MongoDB authentication database; omitted uses PyMongo's default. Credentials require both username and resolved password.
     ssl:
       type: boolean
       optional: true
       description: |
         Oracle uses legacy TCP when omitted and TCPS only when explicitly true.
+        MongoDB defaults to verified TLS even for anonymous connections; set false explicitly for local plaintext.
         PostgreSQL, MySQL, and MSSQL retain their existing connector defaults.
     ssl_ca_cert:
       type: string
       optional: true
-      description: Oracle Thin mode PEM CA bundle file; loaded as a verified SSLContext.
+      description: PEM CA bundle for verified MongoDB TLS or Oracle Thin mode.
     ssl_wallet_location:
       type: string
       optional: true
@@ -50,17 +55,17 @@ source:
       type: integer
       optional: true
       minimum: 1
-      description: Oracle TCP connection timeout in seconds.
+      description: Oracle TCP or MongoDB connection timeout in seconds. MongoDB defaults to 10 for both connection and server selection.
     connection_max_retries:
       type: integer
       optional: true
       minimum: 0
-      description: Oracle retries for transient listener/network errors only.
+      description: Additional retries for transient Oracle or MongoDB network failures. MongoDB defaults to 3.
     connection_retry_delay:
       type: number
       optional: true
       minimum: 0
-      description: Initial Oracle retry delay in seconds; doubles on each retry.
+      description: Initial Oracle or MongoDB retry delay in seconds; doubles on each retry. MongoDB defaults to 1 with a 30-second cap.
 
 target:
   engine:
@@ -77,6 +82,10 @@ target:
     database: { type: string }
     username: { type: string }
     password_secret: { type: string }
+    auth_source:
+      type: string
+      optional: true
+      description: MongoDB authentication database; omitted uses PyMongo's default. Credentials require both username and resolved password.
     routine_definer:
       type: string
       optional: true
@@ -107,11 +116,12 @@ target:
       optional: true
       description: |
         Oracle uses legacy TCP when omitted and TCPS only when explicitly true.
+        MongoDB defaults to verified TLS even for anonymous connections; set false explicitly for local plaintext.
         PostgreSQL, MySQL, and MSSQL retain their existing connector defaults.
     ssl_ca_cert:
       type: string
       optional: true
-      description: Oracle Thin mode PEM CA bundle file; loaded as a verified SSLContext.
+      description: PEM CA bundle for verified MongoDB TLS or Oracle Thin mode.
     ssl_wallet_location:
       type: string
       optional: true
@@ -132,17 +142,17 @@ target:
       type: integer
       optional: true
       minimum: 1
-      description: Oracle TCP connection timeout in seconds.
+      description: Oracle TCP or MongoDB connection timeout in seconds. MongoDB defaults to 10 for both connection and server selection.
     connection_max_retries:
       type: integer
       optional: true
       minimum: 0
-      description: Oracle retries for transient listener/network errors only.
+      description: Additional retries for transient Oracle or MongoDB network failures. MongoDB defaults to 3.
     connection_retry_delay:
       type: number
       optional: true
       minimum: 0
-      description: Initial Oracle retry delay in seconds; doubles on each retry.
+      description: Initial Oracle or MongoDB retry delay in seconds; doubles on each retry. MongoDB defaults to 1 with a 30-second cap.
 
 oracle_privilege_bootstrap:
   type: object
@@ -259,6 +269,38 @@ migration:
     type: string
     enum: [full, cdc-incremental, cdc-continuous]
     default: full
+  mongodb_security:
+    type: object
+    optional: true
+    description: |
+      Opt-in MongoDB-to-MongoDB FULL application security scope. Select exact
+      users and custom roles from the configured SOURCE database. SOURCE and
+      TARGET migration accounts, built-in roles, system databases and
+      cross-database privileges are protected. New TARGET users require a
+      password_secret resolved by the TARGET secret provider. Security
+      administration requires verified TLS; existing local non-TLS MongoDB
+      development connections cannot run this feature. The explicit SOURCE
+      user and custom-role allowlist also approves deletion only for previously
+      managed principals proven absent by complete discovery. Keep an absent
+      principal listed to request its deletion; removing it from the allowlist
+      never deletes it. Preflight validates identity, ownership, dependencies
+      and required permissions before application-data changes. Pause
+      application writes, competing DDL and administrative security changes.
+    properties:
+      users:
+        type: array
+        default: []
+        items:
+          type: object
+          properties:
+            user: { type: string }
+            db: { type: string, optional: true, description: Must equal source.connection.database. }
+            password_secret: { type: string, optional: true, description: Required only when creating a missing TARGET user. }
+      roles:
+        type: array
+        default: []
+        items: { type: string }
+        description: Custom role names in source.connection.database; dependencies are discovered automatically.
   reconcile_target_schema:
     type: boolean
     optional: true

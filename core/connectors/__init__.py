@@ -75,7 +75,6 @@ __all__ = [
 
 _CDC_ENGINE_MAP = {
     "postgresql": PostgresCDCEngine,
-    "mongodb": MongoCDCEngine,
     "mysql": MySQLCDCEngine,
     "mssql": MSSQLCDCEngine,
     "cosmos_mongo": CosmosMongoCDCEngine,

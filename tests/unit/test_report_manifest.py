@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import MagicMock
+from html.parser import HTMLParser
+from pathlib import Path
 
 import pytest
 
@@ -214,6 +215,37 @@ class TestReportManifestIntegration:
         html = builder.build_html()
 
         assert "platform_version" in html or "0.2.3" in html  # version appears in footer
+
+    def test_common_html_footer_links_to_saved_json_and_audit_log(self, tmp_path):
+        result = self._make_result("footer-links")
+        report_dir = tmp_path / "reports"
+        audit_path = tmp_path / "logs" / "footer-links.jsonl"
+        audit_path.parent.mkdir()
+        audit_path.write_text('{"phase":"run_full"}\n', encoding="utf-8")
+
+        builder = ReportBuilder(result, 1000.0, 1100.0, audit_log_path=str(audit_path))
+        html_path, json_path = builder.save(str(report_dir))
+        html_text = Path(html_path).read_text(encoding="utf-8")
+        assert "Rows Per Table" in html_text
+        assert "<th>Table</th>" in html_text
+        assert "Documents per Collection" not in html_text
+
+        class Links(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.hrefs = []
+
+            def handle_starttag(self, tag, attrs):
+                if tag == "a":
+                    self.hrefs.extend(value for key, value in attrs if key == "href")
+
+        links = Links()
+        links.feed(html_text)
+        report_link = next(link for link in links.hrefs if link.endswith(".json"))
+        audit_link = next(link for link in links.hrefs if link.endswith(".jsonl"))
+        assert (report_dir / report_link).resolve() == Path(json_path).resolve()
+        assert (report_dir / audit_link).resolve() == audit_path.resolve()
+        assert "JSON report" in html_text and "Audit log" in html_text
 
 
 if __name__ == "__main__":

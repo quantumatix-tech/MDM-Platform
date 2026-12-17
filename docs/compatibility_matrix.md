@@ -42,7 +42,10 @@ combination has been executed.**
 | Migration Platform | — | — | **0.2.0** | `pyproject.toml` `[project] version` | `python -m migration_platform --version` | Current release, tag `v0.2.0` |
 | Python | **3.11** | 3.11 – 3.12 | **3.12.6** (local), **3.11** (CI, Docker) | `pyproject.toml` `requires-python = ">=3.11"` | `python --version` | Re-checked at startup by `core/preflight.py` |
 
-Python 3.13+ is **UNVERIFIED** — no CI matrix and no recorded run.
+Python 3.13+ remains **UNVERIFIED for general platform support** because there
+is no CI matrix. The MongoDB 9.0.8 local-to-local FULL acceptance run was
+executed on Python 3.13.4; this does not establish support for every engine or
+deployment flow.
 
 ---
 
@@ -72,7 +75,7 @@ Consistency of the declared metadata is enforced by `scripts/release_validation.
 | PostgreSQL | `psycopg[binary]` | `psycopg` (v3) | `>=3.0` | 3.3.6 | `psycopg.connect(**kwargs)` |
 | MySQL | `mysql-connector-python` | `mysql.connector` | `>=8.0` | 26.7.0 | `mysql.connector.connect(**kwargs)` |
 | MySQL CDC | `mysql-replication` | `pymysqlreplication` | `>=0.44` | 1.0.17 | `BinLogStreamReader` |
-| MongoDB | `pymongo` | `pymongo` | `>=4.0` | 4.18.2 | `MongoClient` |
+| MongoDB | `pymongo` | `pymongo` | `>=4.0` | 4.15.4 | `MongoClient` |
 | Cosmos DB | `pymongo` (MongoDB API) | `pymongo` | `>=4.0` | 4.18.2 | `MongoClient` |
 
 **MSSQL note:** the driver library version is not the only requirement. The
@@ -197,12 +200,16 @@ MySQL-to-MySQL has "no recorded live local-to-local run".
 
 ### 5.4 MongoDB and Cosmos DB
 
-| Engine | Engine version | Status | Evidence |
+| Engine / direction | Engine version | Status | Evidence |
 |---|---|---|---|
-| MongoDB | **Not recorded** | **UNVERIFIED** | `platform_architecture.md:970` — "have not been exercised against a live endpoint in this phase" |
-| Cosmos DB (MongoDB API) | **Not recorded** | **UNVERIFIED** | Same |
+| MongoDB local → local FULL | **9.0.8 → 9.0.8** | **TESTED** | `docs/mongodb/MONGODB_E2E_TESTING.md` — run `fc2e2389c569443b888616876d92d6a0`; 6 collections, 8 documents, exact BSON equality, zero failures; application package 0.5.0 |
+| MongoDB cloud directions | **Not recorded** | **UNVERIFIED** | No cloud MongoDB run is included in the cited acceptance evidence |
+| Cosmos DB (MongoDB API) | **Not recorded** | **UNVERIFIED** | No recorded live E2E run |
 
-Container images `mongo:7.0` exist in compose and CI but no run is recorded.
+The `mongo:7.0` container in compose/CI is a test service, not evidence for
+MongoDB 7.0 product support. The recorded live evidence is limited to the
+local-to-local FULL flow above; CDC/incremental and cross-engine MongoDB flows
+are unsupported.
 
 ### 5.5 Cloud engines
 
@@ -223,7 +230,7 @@ evidence does not support. Treat the following as **UNVERIFIED**, not supported:
 |---|---|---|
 | `PostgreSQL (any version, local or cloud)` | `USER_GUIDE.md:128` | Only 17.4 (local) and 16 (Azure) have recorded runs |
 | `MySQL 5.7+` | `USER_GUIDE.md:129` | No MySQL E2E run recorded; CI runs 8.0 |
-| `MongoDB 4.0+` | `USER_GUIDE.md:130` | No run recorded; `platform_architecture.md:970` states never exercised live |
+| `MongoDB 4.0+` | `USER_GUIDE.md:130` | The live run establishes MongoDB 9.0.8 local-to-local FULL only; other server versions and deployment directions remain unverified |
 | `SQL Server (requires ODBC Driver 18)` | `USER_GUIDE.md:131` | ODBC Driver 18 requirement is accurate; no engine version given |
 
 These have **not** been edited in place, because `USER_GUIDE.md` is outside the

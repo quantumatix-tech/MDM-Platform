@@ -1,5 +1,166 @@
 # Migration Platform — Complete User Guide
 
+## MongoDB-to-MongoDB FULL quick start
+
+This project supports native MongoDB-to-MongoDB **FULL** migration through the
+shared migration CLI. Use this section for an initial setup, then follow the
+[MongoDB FULL runbook](mongodb/MONGODB_FULL_MIGRATION.md) for full ownership,
+metadata, permission, report, and recovery details. The final isolated
+acceptance status and exceptions are recorded in the
+[MongoDB manual E2E guide](mongodb/MONGODB_E2E_TESTING.md#task-15-final-closure).
+Development and functional QA are closed for the tested MongoDB FULL scope;
+this does not imply unconditional production readiness.
+
+### Prerequisites and Windows MongoDB setup
+
+- Python 3.11 or newer and the project dependencies from `pyproject.toml`.
+- MongoDB Server 4.0 or newer on both endpoints; a standalone server or
+  replica set is supported. Sharded, config-server and load-balanced endpoints
+  are blocked. Target version must be compatible with source metadata; view
+  migration has additional version checks.
+- `mongosh` installed separately from MongoDB Server.
+- A distinct SOURCE and TARGET database, provisioned migration access to each
+  endpoint (the main local QA profile uses `mongo_admin` for both), and an
+  application-write/DDL pause for the duration of every FULL run.
+
+On Windows, install MongoDB Community Server using the official
+[Windows MSI guide](https://www.mongodb.com/docs/manual/administration/install-community-windows/).
+Install `mongosh` separately, then use the Services console to check that the
+dedicated MongoDB service is running. For a local sandbox, bind only to
+`127.0.0.1`; do not expose an unauthenticated service to a network. Configure
+authentication in `mongod.cfg` and restart the service as described in the
+MongoDB [access control guide](https://www.mongodb.com/docs/manual/core/authorization/).
+For a self-managed server, the configuration setting is:
+
+```yaml
+security:
+  authorization: enabled
+```
+
+Follow MongoDB's documented first-user/bootstrap procedure before enabling
+authorization on a fresh server. The checked-in local QA profile uses the
+existing `mongo_admin` account as configured; other deployments should use
+DBA-provisioned migration accounts with database-scoped roles, not a bootstrap
+administrator.
+Use MongoDB's [replica-set deployment guide](https://www.mongodb.com/docs/manual/tutorial/deploy-replica-set/)
+if a replica set is needed; replica-set configuration is not required for FULL.
+
+Create/populate SOURCE and prepare TARGET access with `mongosh` as a DBA.
+Do not manually create framework metadata or generate identity UUIDs. Explicit
+registration automatically creates `_dmt_migration_identity` on both endpoints
+and initializes TARGET `_dmt_migration_ownership`. Use scoped registration
+credentials for this one-time operation, then normal read-only SOURCE credentials
+for FULL. No replica-set conversion or extra database is required. SOURCE can
+have zero application collections; identity is independent of application data.
+See [registration and recovery](mongodb/MONGODB_FULL_MIGRATION.md#explicit-registration-and-onboarding).
+
+The SOURCE migration account needs catalog access (`listCollections`,
+`listIndexes`) and `find` on selected collections. TARGET permissions are
+operation-dependent: collection creation/read/insert/update, removal for FULL
+clear, dropping only verified obsolete managed collections, and ownership
+ledger access. Metadata/view actions can additionally require `createIndex`,
+`dropIndex`, `collMod`, `dropCollection` and scoped validation bypass. The
+read-only preflight checks the plan's required actions and reports missing
+permissions before application collection clearing. For other deployments,
+prefer separate least-privilege accounts; see the
+[permission list](mongodb/MONGODB_FULL_MIGRATION.md#permissions).
+
+### Install, configure secrets, and run
+
+From the repository root, install runtime dependencies (or include development
+tools if you will run tests):
+
+```powershell
+python -m pip install .
+# For development and the test suites instead:
+python -m pip install -e ".[dev]"
+python -m migration_platform --help
+```
+
+For the existing healthcare QA pair, use the main
+`config/mongodb_local_to_local.yaml` as configured. It uses `mongo_admin` for
+both registered endpoints, separate environment secret references, and
+verified TLS with the configured CA. Do not run identity registration again
+for this already registered pair. Use a separate YAML and register that pair
+explicitly when onboarding a different database pair. The connector defaults
+to verified TLS if `ssl` is omitted; hostname verification remains enabled.
+Never put a password or credential-bearing MongoDB URI in YAML.
+
+The `env` provider resolves each `password_secret` name from a process
+environment variable prefixed with `SECRET_`. This PowerShell helper prompts
+without echoing passwords and keeps the variables in the current process. Since
+this local profile uses the same `mongo_admin` principal and server at both
+endpoints, enter that account's password at both prompts:
+
+```powershell
+function Set-SecretEnvironmentVariable([string]$Name, [string]$Prompt) {
+    $secure = Read-Host $Prompt -AsSecureString
+    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try {
+        [Environment]::SetEnvironmentVariable(
+            $Name,
+            [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer),
+            'Process'
+        )
+    }
+    finally {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
+        $secure.Dispose()
+    }
+}
+Set-SecretEnvironmentVariable 'SECRET_mongodb_local_source_pass' 'SOURCE mongo_admin password'
+Set-SecretEnvironmentVariable 'SECRET_mongodb_local_target_pass' 'TARGET mongo_admin password'
+```
+
+Run normal FULL with the main YAML:
+
+```powershell
+python -m migration_platform --config config/mongodb_local_to_local.yaml --mode full --no-live-ui --exit-after-run
+```
+
+After the run, remove the process secrets:
+
+```powershell
+Remove-Item Env:SECRET_mongodb_local_source_pass -ErrorAction SilentlyContinue
+Remove-Item Env:SECRET_mongodb_local_target_pass -ErrorAction SilentlyContinue
+```
+
+Save the run ID, exit code, JSON/HTML reports and audit log. On repeat FULL,
+MongoDB replaces documents only in UUID-verified managed TARGET collections;
+independent target objects are preserved and same-name untracked objects block.
+For optional business user/custom-role migration, configure exact SOURCE
+principal allowlists and TARGET password secrets as described in the
+[MongoDB FULL runbook](mongodb/MONGODB_FULL_MIGRATION.md#opt-in-users-and-custom-roles).
+
+MongoDB FULL validates inventory, metadata and bounded BSON comparisons;
+count equality alone is not proof of equal content. JSON/HTML reports show
+matched, missing, extra and mismatched counts without document values. TTL
+collections make content validation uncertain because MongoDB's background
+TTL monitor can change membership during the scan. A failed run may leave
+partial TARGET state; inspect report, audit log and ownership journal before
+rerunning. Active/uncertain locks are not automatically taken over. This is
+not a rollback or an atomic whole-database snapshot. Interrupted identity
+registration has offline-only coverage, TTL content validation can be
+uncertain, and HTML visual review remains open. See the runbook for unsupported
+types, role/view identity limits, recovery steps and acceptance boundaries.
+
+### Optional managed user and role synchronization
+
+Add exact SOURCE users and custom roles to `migration.mongodb_security` to
+enable security synchronization. The configured list is also the deletion
+approval list: leave a previously managed principal's name configured after
+removing it from SOURCE to remove its verified TARGET counterpart. An empty
+SOURCE security inventory is supported when those approvals remain. Removing
+a name from configuration does not delete the TARGET principal. Preflight
+checks complete SOURCE discovery, identity, ownership, dependencies and
+plan-specific permissions before application changes. Security operations
+require verified TLS on TARGET. Pause application writes, competing DDL and
+administrative security changes throughout FULL. Administrators, migration
+accounts, built-in principals and independent TARGET principals are protected;
+existing managed TARGET passwords are preserved. See the [security runbook
+section](mongodb/MONGODB_FULL_MIGRATION.md#opt-in-users-and-custom-roles) and
+[security E2E procedure](mongodb/MONGODB_E2E_TESTING.md#4b-verify-automatic-managed-principal-deletion).
+
 > **Project:** `migration-platform`
 > **Last Successful Run:** PostgreSQL to Azure PostgreSQL, 13.8s, 100% success
 
@@ -7,6 +168,7 @@
 
 ## Table of Contents
 
+- [MongoDB-to-MongoDB FULL quick start](#mongodb-to-mongodb-full-quick-start)
 1. [What This Platform Does](#1-what-this-platform-does)
 2. [Architecture Overview](#2-architecture-overview)
 3. [Installation & Setup](#3-installation--setup)
@@ -187,10 +349,35 @@ choco install msodbcsql18
 | PostgreSQL to Azure PostgreSQL | Yes | Yes |
 | MySQL to MySQL | Yes | Yes |
 | MySQL to PostgreSQL | Yes | No |
-| MongoDB to MongoDB | Yes | Yes |
-| MongoDB to Cosmos DB | Yes | Yes |
+| MongoDB to MongoDB | Yes | No |
+| MongoDB to Cosmos DB | Unverified in this roadmap | No |
 | MSSQL to MSSQL | Yes | Yes |
 | MSSQL to PostgreSQL | Yes | No |
+
+### MongoDB-to-MongoDB FULL
+
+MongoDB-to-MongoDB FULL discovers ordinary collections, creates missing target
+collections, clears documents from verified managed collections, and removes
+verified managed collections that no longer exist in SOURCE. Empty SOURCE
+collections are retained. Independent target-only collections are preserved;
+untracked same-name collections block the run. Pause application writes and
+competing DDL for the entire run. FULL also synchronizes supported native
+indexes, validators, default collation and index defaults for verified managed
+collections. Independent target indexes remain untouched, ambiguous conflicts
+block, and immutable option mismatches are rejected before clearing documents.
+Native views are discovered and synchronized after collection loading in
+dependency order. Untracked same-name views are never adopted; conflicts and
+ambiguous ownership are blocked. View pipelines and collations are validated as
+metadata, without copying view query results or counting them as application
+documents. TTL expiration may affect exact document counts. Review the
+[MongoDB FULL migration runbook](mongodb/MONGODB_FULL_MIGRATION.md) for
+supported metadata, view ownership limitations, raw BSON preservation,
+`migration.batch_size`, required permissions, recovery steps and current
+limits. Native BSON replacements avoid JSON or relational projection and retain
+source `_id` values and BSON encodings. Native MongoDB is disabled as a CDC
+source or target; MongoDB-involving CDC modes are rejected before connecting.
+MongoDB-to-Cosmos FULL is outside the Task 13 acceptance scope and is not
+covered by the MongoDB FULL support claim.
 
 ---
 

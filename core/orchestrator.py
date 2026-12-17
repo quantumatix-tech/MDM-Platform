@@ -14,6 +14,7 @@ from typing import Any
 from core.alerting import create_notifier
 from core.assessment.report_generator import AssessmentReport, AssessmentReportGenerator
 from core.audit_logger import audit_log, get_run_id, set_run_id
+from core.audit_logger import safe_error_text as _safe_error_text
 from core.connectors import create_cdc_engine
 from core.connectors.base import (
     CDCEngine,
@@ -22,6 +23,15 @@ from core.connectors.base import (
     TargetConnector,
     UpsertResult,
 )
+from core.connectors.mongodb import reject_mongodb_cdc
+from core.connectors.mongodb._models import (
+    MongoConnectionError,
+    connection_error,
+    validate_configuration,
+)
+from core.connectors.mongodb.preflight import MongoMigrationError
+from core.connectors.mongodb.preflight import run_preflight as mongo_preflight
+from core.connectors.mongodb.preflight import validation_failure as mongo_validation_failure
 from core.connectors.mssql.objects.partition import PartitionDefinitionMismatch
 from core.connectors.oracle import permissions as oracle_permissions
 from core.dependency_order import build_dependency_graph, order_data_load_objects
@@ -29,22 +39,6 @@ from core.schema_mapping.registry import TypeMappingRegistry
 from core.secrets import create_secret_provider
 from core.status_server import StatusServer
 from core.validator import Validator
-
-
-def _safe_error_text(value: Any, secret_values: Any = ()) -> str:
-    """Redact common credential formats before exposing errors to reports/UI."""
-    raw = str(value)
-    for secret in sorted(
-        {str(item) for item in secret_values if item is not None and str(item)},
-        key=len, reverse=True,
-    ):
-        raw = raw.replace(secret, "<redacted>")
-    text = " ".join(raw.split())
-    text = re.sub(
-        r"(?i)\b(password|passwd|pwd|secret|token|access_key)\s*[:=]\s*[^\s,;]+",
-        r"\1=<redacted>", text,
-    )
-    return re.sub(r"(://[^:/\s]+:)[^@/\s]+@", r"\1<redacted>@", text)
 
 
 def _oracle_exception_diagnostic(
@@ -58,6 +52,8 @@ def _oracle_exception_diagnostic(
     while current is not None and id(current) not in seen:
         chain.append(current)
         seen.add(id(current))
+        if isinstance(current, (MongoConnectionError, MongoMigrationError)):
+            break  # MongoDB diagnostics have already removed document and credential payloads.
         current = current.__cause__ or current.__context__
     frames = traceback.extract_tb(error.__traceback__) if error.__traceback__ else []
     frame = frames[-1] if frames else None
@@ -183,6 +179,9 @@ class MigrationOrchestrator:
         self._registry = TypeMappingRegistry()
         self._assessment_gen = AssessmentReportGenerator(self._registry)
         self._batch_size = config.get("migration", {}).get("batch_size", 1000)
+        configure_mongo_batch = getattr(self._source, "configure_batch_size", None)
+        if config.get("source", {}).get("engine") == "mongodb" and callable(configure_mongo_batch):
+            configure_mongo_batch(self._batch_size)
         self._mode = config.get("migration", {}).get("mode", "full")
         self._stop_on_error = config.get("migration", {}).get("stop_on_error", False)
         self._allow_source_service_restart = config.get("cdc", {}).get(
@@ -209,6 +208,7 @@ class MigrationOrchestrator:
         )
         self._status = status_server
         self._redaction_secrets: set[str] = set()
+        self._mongodb_last_progress = 0
 
     def _resolve_secrets(self, config: dict[str, Any]) -> dict[str, Any]:
         if self._secret_resolver is None:
@@ -220,6 +220,20 @@ class MigrationOrchestrator:
 
     def _update_status(self, phase: str, progress: int, errors: list[str]) -> None:
         if self._status is not None:
+            is_mongo_run = "mongodb" in (
+                self._config.get("source", {}).get("engine"),
+                self._config.get("target", {}).get("engine"),
+            )
+            if is_mongo_run and phase in {
+                "extensions", "schemas", "custom_types", "create_sequences", "create_tables",
+                "create_partitions", "apply_constraints", "row_level_security", "views",
+                "materialized_views", "apply_sequence_ownership", "advance_sequences",
+                "functions", "synonyms", "triggers", "grants", "comments",
+            }:
+                return
+            if is_mongo_run:
+                progress = max(progress, getattr(self, "_mongodb_last_progress", 0))
+                self._mongodb_last_progress = progress
             self._status.update_status(
                 phase, progress, [self._redact_error(error) for error in errors]
             )
@@ -247,6 +261,8 @@ class MigrationOrchestrator:
             try:
                 schema_name = schema_map.get(obj_name) if schema_map else None
                 total += self._source.get_object_count(obj_name, schema_name=schema_name)
+            except MongoMigrationError:
+                raise
             except Exception:
                 pass
         return total
@@ -264,6 +280,13 @@ class MigrationOrchestrator:
         safe_error = self._redact_error(error)
         oracle_failure = (
             self._config.get("target", {}).get("engine") == "oracle"
+            and isinstance(error, BaseException)
+        )
+        mongo_failure = (
+            "mongodb" in (
+                self._config.get("source", {}).get("engine"),
+                self._config.get("target", {}).get("engine"),
+            )
             and isinstance(error, BaseException)
         )
         diagnostic = (
@@ -295,6 +318,22 @@ class MigrationOrchestrator:
                     if diagnostic["data_migration_completed"] else ""
                 )
                 + f"{diagnostic['action']}"
+            )
+        elif mongo_failure:
+            frames = traceback.extract_tb(error.__traceback__) if error.__traceback__ else []
+            frame = frames[-1] if frames else None
+            role = "TARGET" if connector == "target" else "SOURCE" if connector == "source" else "SOURCE/TARGET"
+            database = self._config.get("target" if role == "TARGET" else "source", {}).get("database", "<configured database>")
+            code = getattr(error, "code", None)
+            location = (
+                f"{pathlib.Path(frame.filename).name}:{frame.lineno} in {frame.name}()"
+                if frame else "not available for a synthesized diagnostic"
+            )
+            message = (
+                f"MongoDB phase {phase} failed for {role} database {database!r}, object {object_name!r}; "
+                f"operation {type(error).__name__}, code {code if isinstance(code, int) else 'unavailable'}, "
+                f"location {location}: {safe_error}. Target state may be partial; inspect the run report and "
+                "ownership journal, resolve the cause, then rerun FULL. Active or uncertain locks require operator review."
             )
         else:
             message = f"{phase} failed for object {object_name!r}: {safe_error}"
@@ -687,6 +726,7 @@ class MigrationOrchestrator:
                 self._target.close()
 
     def run_full(self, *, approve_legacy_permissions: bool = False) -> dict[str, Any]:
+        self._mongodb_last_progress = 0
         run_id = get_run_id()
         set_run_id(run_id)
         start_time = time.time()
@@ -748,6 +788,14 @@ class MigrationOrchestrator:
 
         try:
             # ---------- Connect ----------
+            source_engine = self._config.get("source", {}).get("engine")
+            target_engine = self._config.get("target", {}).get("engine")
+            mongo_run = "mongodb" in (source_engine, target_engine)
+            mongo_objects = None
+            for role, engine, endpoint in (("source", source_engine, self._source),
+                                           ("target", target_engine, self._target)):
+                if engine == "mongodb":
+                    validate_configuration(endpoint._config, role)
             if "oracle_permission_migration" in self._config:
                 if not isinstance(oracle_permission_policy, dict):
                     raise RuntimeError("oracle_permission_migration must be an object")
@@ -801,11 +849,34 @@ class MigrationOrchestrator:
             result["phases"]["connect"] = "success"
             self._update_status("connect", 2, [])
 
-            self._target.ensure_database_exists()
-            result["phases"]["ensure_database"] = "success"
+            object_stats = result["phases"]
+            if mongo_run:
+                object_stats = result["phases"]["mongodb_objects"] = {}
+                report = result["phases"]["mongodb_preflight"] = {}
+                _, mongo_objects = mongo_preflight(
+                    self._source, self._target, source_engine, target_engine, report,
+                    security_policy=self._config.get("migration", {}).get("mongodb_security"),
+                    target_secret_resolver=self._target_secret_resolver,
+                    redaction_secrets=self._redaction_secrets,
+                )
+                audit_log(phase="mongodb_preflight", status="passed", details=report)
+                if target_engine == "mongodb":
+                    self._target.begin_ownership(get_run_id())
+                    audit_log(
+                        phase="mongodb_ownership", status="started",
+                        details={"state": "active", "objects": len(report.get("ownership", {}).get("objects", {}))},
+                    )
+                self._update_status("mongodb_preflight", 3, [])
+            if target_engine == "mongodb":
+                result["phases"]["ensure_database"] = "manual preparation"
+            else:
+                self._target.ensure_database_exists()
+                result["phases"]["ensure_database"] = "success"
             self._update_status("ensure_database", 4, [])
 
-            if self._config.get("source", {}).get("engine") == "db2":
+            if mongo_objects is not None:
+                objects = mongo_objects
+            elif self._config.get("source", {}).get("engine") == "db2":
                 objects = [
                     f"{schema}.{table}"
                     for schema, table in self._source.list_objects_with_schema()
@@ -1367,7 +1438,7 @@ class MigrationOrchestrator:
                     message = self._record_object_failure(
                         object_failures, all_errors, "create_table", obj_name, exc
                     )
-                    result["phases"][obj_name] = {
+                    object_stats[obj_name] = {
                         "status": "creation_failed",
                         "success": 0,
                         "failure": 1,
@@ -1747,16 +1818,21 @@ class MigrationOrchestrator:
             result["phases"]["data_load_order"] = data_load_order
             data_dependencies, _, _ = build_dependency_graph(all_schemas, objects)
             schema_map = {name: (s.schema_name if hasattr(s, "schema_name") else None) for name, s in all_schemas.items()}
-            schema_preparation_complete = (
-                is_db2
-                or not (mssql_full_reconciliation or oracle_full_sync)
-                or (
-                    not failed_objects
-                    and set(all_schemas) == set(objects)
-                    and partition_definition_validation_passed
-                    and oracle_object_preparation_complete
+            if target_engine == "mongodb":
+                schema_preparation_complete = (
+                    not failed_objects and set(all_schemas) == set(objects)
                 )
-            )
+            else:
+                schema_preparation_complete = (
+                    is_db2
+                    or not (mssql_full_reconciliation or oracle_full_sync)
+                    or (
+                        not failed_objects
+                        and set(all_schemas) == set(objects)
+                        and partition_definition_validation_passed
+                        and oracle_object_preparation_complete
+                    )
+                )
             if schema_preparation_complete and is_db2:
                 from core.orchestration.db2_full import run_db2_full_replacement
 
@@ -1764,7 +1840,16 @@ class MigrationOrchestrator:
                 if isinstance(replacement, dict) and replacement.get("status") != "success":
                     raise RuntimeError(replacement.get("error", "Db2 FULL replacement failed"))
                 schema_preparation_complete = False
-            if schema_preparation_complete:
+            if target_engine == "mongodb":
+                if schema_preparation_complete:
+                    result["phases"]["full_target_sync"] = self._target.prepare_full_sync()
+                else:
+                    result["phases"]["full_target_sync"] = {
+                        "strategy": "collection-scoped-clear-and-reload",
+                        "status": "skipped",
+                        "reason": "Collection preparation was incomplete; no managed target collections were cleared or dropped.",
+                    }
+            elif schema_preparation_complete:
                 cleared_objects = self._target.clear_objects_for_full_sync(list(all_schemas))
                 result["phases"]["full_target_sync"] = {
                     "strategy": "clear-before-load",
@@ -1806,7 +1891,7 @@ class MigrationOrchestrator:
                     all_errors.append(f"ENUM reconciliation: {exc}")
             total_rows = self._estimate_total_rows(data_load_order, schema_map)
             processed_rows = 0
-            data_load_statuses: dict[str, dict[str, str]] = {}
+            data_load_statuses: dict[str, dict[str, Any]] = {}
 
             def record_data_load_status(
                 object_name: str,
@@ -1816,18 +1901,27 @@ class MigrationOrchestrator:
                 source_rows: int | None = None,
                 success: int = 0,
                 failure: int = 0,
+                uncertain: int = 0,
+                batches: int = 0,
+                documents_read: int = 0,
                 errors: list[str] | None = None,
             ) -> None:
                 status_entry = {"status": status, "reason": reason}
+                if target_engine == "mongodb":
+                    status_entry["documents_read"] = documents_read
                 data_load_statuses[object_name] = status_entry
-                result["phases"][object_name] = {
+                object_stats[object_name] = {
                     "status": status,
                     "reason": reason,
                     "source_rows": source_rows,
                     "success": success,
                     "failure": failure,
+                    "uncertain": uncertain,
+                    "batches": batches,
                     "errors": list(errors or []),
                 }
+                if target_engine == "mongodb":
+                    object_stats[object_name]["documents_read"] = documents_read
 
             def finalize_data_load(status: str | None = None) -> None:
                 counts = {
@@ -1847,6 +1941,11 @@ class MigrationOrchestrator:
                     "counts": counts,
                     "tables": data_load_statuses,
                 }
+                if target_engine == "mongodb":
+                    result["phases"]["data"]["documents_read"] = sum(
+                        int(item.get("documents_read", 0))
+                        for item in data_load_statuses.values()
+                    )
                 # Keep the historical phase key available to existing report
                 # consumers while the registered "data" phase carries the
                 # richer per-table outcome payload.
@@ -1874,7 +1973,7 @@ class MigrationOrchestrator:
             if not schema_preparation_complete and not is_db2:
                 preparation_reason = result["phases"]["full_target_sync"]["reason"]
                 for object_name in data_load_order:
-                    existing = result["phases"].get(object_name, {})
+                    existing = object_stats.get(object_name, {})
                     if not isinstance(existing, dict):
                         existing = {}
                     if object_name in failed_objects:
@@ -1909,15 +2008,25 @@ class MigrationOrchestrator:
                 count: int | None = None
                 failure_reason: str | None = None
                 stop_exception: BaseException | None = None
+                batch_count = 0
+                object_documents_read = 0
                 data_operation_connector = "Oracle source"
                 try:
                     count = self._source.get_object_count(obj_name, schema_name=schema.schema_name if hasattr(schema, "schema_name") else None)
                     rows = self._source.export_full(obj_name, schema_name=schema.schema_name if hasattr(schema, "schema_name") else None)
                     for chunk in self._chunked(rows, self._batch_size):
+                        batch_count += 1
+                        if target_engine == "mongodb":
+                            object_documents_read += len(chunk)
                         data_operation_connector = "Oracle target"
                         chunk_result = self._target.upsert_batch(obj_name, iter(chunk), schema)
+                        if target_engine == "mongodb":
+                            self._target.record_full_sync_batch(
+                                attempted=len(chunk), result=chunk_result
+                            )
                         upsert_result.success_count += chunk_result.success_count
                         upsert_result.failure_count += chunk_result.failure_count
+                        upsert_result.uncertain_count += chunk_result.uncertain_count
                         upsert_result.errors.extend(chunk_result.errors)
                         upsert_result.failed_items.extend(chunk_result.failed_items)
                         processed_rows += chunk_result.success_count
@@ -1931,11 +2040,18 @@ class MigrationOrchestrator:
                         # The next iteration of the lazy SOURCE iterator happens
                         # before the loop body runs again.
                         data_operation_connector = "Oracle source"
+                        if chunk_result.uncertain_count:
+                            close_rows = getattr(rows, "close", None)
+                            if callable(close_rows):
+                                close_rows()
+                            break
 
-                    if upsert_result.failure_count:
+                    if upsert_result.failure_count or upsert_result.uncertain_count:
                         data_operation_connector = "Oracle target"
                         details = "; ".join(upsert_result.errors) or (
                             f"target reported {upsert_result.failure_count} failed row(s)"
+                            + (f" and {upsert_result.uncertain_count} uncertain outcome(s)"
+                               if upsert_result.uncertain_count else "")
                         )
                         message = self._record_object_failure(
                             object_failures, all_errors, "data_load", obj_name, details,
@@ -1978,14 +2094,24 @@ class MigrationOrchestrator:
                         )
 
                 if failure_reason:
+                    if target_engine == "mongodb":
+                        self._target.record_full_sync_load_failure(obj_name, failure_reason)
                     record_data_load_status(
                         obj_name,
                         "FAILED",
                         failure_reason,
                         source_rows=count or 0,
                         success=upsert_result.success_count,
-                        failure=max(upsert_result.failure_count, 1),
+                        failure=max(
+                            upsert_result.failure_count,
+                            1 if not upsert_result.uncertain_count else 0,
+                        ),
                         errors=upsert_result.errors,
+                        uncertain=upsert_result.uncertain_count,
+                        batches=batch_count,
+                        documents_read=(
+                            object_documents_read
+                        ),
                     )
                     if self._stop_on_error:
                         for pending_name in data_load_order[idx:]:
@@ -2000,22 +2126,126 @@ class MigrationOrchestrator:
                         finalize_data_load("FAILED")
                         raise stop_exception or RuntimeError(failure_reason)
                 else:
+                    if target_engine == "mongodb":
+                        try:
+                            self._target.complete_full_sync_object(obj_name)
+                        except Exception as exc:  # noqa: BLE001 - object state finalization is a connector boundary
+                            failure_reason = self._record_object_failure(
+                                object_failures, all_errors, "data_load", obj_name, exc,
+                            )
+                            failed_objects.add(obj_name)
+                            upsert_result.errors.append(failure_reason)
+                            self._target.record_full_sync_load_failure(obj_name, failure_reason)
+                    if failure_reason:
+                        record_data_load_status(
+                            obj_name, "FAILED", failure_reason,
+                            source_rows=count or 0,
+                            success=upsert_result.success_count,
+                            failure=1,
+                            errors=upsert_result.errors,
+                            uncertain=upsert_result.uncertain_count,
+                            batches=batch_count,
+                            documents_read=(
+                                object_documents_read
+                            ),
+                        )
+                        if self._stop_on_error:
+                            for pending_name in data_load_order[idx:]:
+                                record_data_load_status(
+                                    pending_name, "SKIPPED",
+                                    f"Not attempted because migration.stop_on_error=true after {obj_name} failed ownership finalization.",
+                                )
+                            finalize_data_load("FAILED")
+                            raise RuntimeError(failure_reason)
+                        continue
                     record_data_load_status(
                         obj_name,
                         "SUCCESS",
-                        f"Loaded {upsert_result.success_count} target row(s) successfully.",
+                        (
+                            f"Loaded {upsert_result.success_count} MongoDB document(s) successfully."
+                            if target_engine == "mongodb"
+                            else f"Loaded {upsert_result.success_count} target row(s) successfully."
+                        ),
                         source_rows=count or 0,
                         success=upsert_result.success_count,
                         failure=0,
                         errors=upsert_result.errors,
+                        uncertain=upsert_result.uncertain_count,
+                        batches=batch_count,
+                        documents_read=(
+                            object_documents_read
+                        ),
                     )
             if schema_preparation_complete:
                 finalize_data_load()
 
+            if target_engine == "mongodb" and schema_preparation_complete:
+                metadata_result = self._target.apply_full_sync_metadata()
+                result["phases"]["mongodb_metadata_sync"] = metadata_result
+                for failure in metadata_result.get("failed_operations", []):
+                    name = failure["collection"]
+                    reason = failure["error"]
+                    failed_objects.add(name)
+                    self._record_object_failure(
+                        object_failures, all_errors, "mongodb_metadata_sync", name, reason
+                    )
+                collection_failures = set(failed_objects) & set(objects)
+                view_plan = getattr(self._target, "_view_plan", None)
+                if view_plan and view_plan.get("actions"):
+                    view_result = self._target.apply_full_sync_views(
+                        failed_dependencies=collection_failures
+                    )
+                else:
+                    view_result = {
+                        "status": "not_applicable", "created": [], "updated": [],
+                        "unchanged": [], "removed": [], "preserved": [], "failed": [],
+                        "validation": {},
+                    }
+                result["phases"]["mongodb_view_sync"] = view_result
+                if getattr(self._target, "_full_sync_report", None) is not None:
+                    self._target._full_sync_report["views"] = view_result
+                for failure in view_result.get("failed", []):
+                    name = failure["view"]
+                    reason = failure["error"]
+                    failed_objects.add(name)
+                    self._record_object_failure(
+                        object_failures, all_errors, "mongodb_view_sync", name, reason
+                    )
+                security_plan = getattr(self._target, "_security_plan", None) or {}
+                if security_plan.get("enabled"):
+                    if schema_preparation_complete and not failed_objects:
+                        try:
+                            security_result = self._target.apply_full_security()
+                        except Exception:
+                            result["phases"]["mongodb_security_sync"] = getattr(
+                                self._target, "_security_report", {"status": "failed"}
+                            )
+                            raise
+                    else:
+                        security_result = {
+                            "status": "skipped",
+                            "reason": (
+                                "Security changes were withheld because application collections, metadata, "
+                                "or views did not complete successfully."
+                            ),
+                        }
+                    result["phases"]["mongodb_security_sync"] = security_result
+                    if security_result.get("status") not in {"success", "disabled", "skipped"}:
+                        failed_objects.add("<MongoDB security>")
+                        self._record_object_failure(
+                            object_failures,
+                            all_errors,
+                            "mongodb_security_sync",
+                            "<security>",
+                            security_result.get("error", "MongoDB security synchronization did not complete successfully."),
+                        )
+
             if not is_db2:
                 # ---------- Phase 6+7+8: Indexes, FKs, Check Constraints ----------
                 constraint_results: dict[str, str] = {}
-                if oracle_full_sync and not schema_preparation_complete:
+                if target_engine == "mongodb":
+                    constraint_results = {name: "handled by MongoDB metadata synchronization" for name in all_schemas}
+                elif oracle_full_sync and not schema_preparation_complete:
                     constraint_results = {
                         obj_name: "skipped: Oracle schema preparation incomplete"
                         for obj_name in all_schemas
@@ -2697,6 +2927,15 @@ class MigrationOrchestrator:
                 if obj_name not in failed_objects
                 and data_load_statuses.get(obj_name, {}).get("status") != "SKIPPED"
             ]
+            ttl_validation_limited = []
+            if mongo_run and target_engine == "mongodb":
+                ttl_validation_limited = sorted(
+                    name for name in validation_objects
+                    if self._target._metadata_plan.get(name, {}).get("ttl_present")
+                )
+                validation_objects = [
+                    name for name in validation_objects if name not in set(ttl_validation_limited)
+                ]
             if is_db2:
                 validation = result.get("phases", {}).get("validation")
                 if not isinstance(validation, dict) or not validation.get("checks"):
@@ -2729,9 +2968,137 @@ class MigrationOrchestrator:
                 }
             else:
                 validation = self.validate(validation_objects, schema_map=schema_map)
+            if (
+                source_engine == target_engine == "mongodb"
+                and schema_preparation_complete and not objects
+            ):
+                validation.update(
+                    status="success",
+                    reason="Registered SOURCE has no application collections; native inventory and metadata checks still apply.",
+                )
+            if ttl_validation_limited:
+                validation["ttl_validation_limited"] = ttl_validation_limited
+                if not validation.get("checks") and not validation_objects:
+                    validation.update(
+                        status="success",
+                        reason=(
+                            "Exact document-count validation was skipped for collections with active TTL indexes; "
+                            "MongoDB background expiration may change counts during migration."
+                        ),
+                    )
             if not is_db2:
                 result["phases"]["validation"] = validation
+            if mongo_run and source_engine == target_engine == "mongodb" and schema_preparation_complete:
+                try:
+                    content_validation = self._target.validate_mongodb_full(self._source)
+                except Exception as exc:
+                    frames = traceback.extract_tb(exc.__traceback__) if exc.__traceback__ else []
+                    frame = frames[-1] if frames else None
+                    location = getattr(exc, "location", None) or (
+                        {"file": frame.filename, "function": frame.name, "line": frame.lineno}
+                        if frame else None
+                    )
+                    safe_exception = self._redact_error(exc)
+                    content_validation = {
+                        "status": "failed",
+                        "operation": getattr(
+                            exc, "operation", "compare MongoDB BSON collections"
+                        ),
+                        "endpoint": getattr(exc, "endpoint_role", None),
+                        "database": getattr(exc, "database", None),
+                        "collection": getattr(exc, "collection", None),
+                        "error": safe_exception,
+                        "exception_class": getattr(
+                            exc, "driver_exception_class", type(exc).__name__
+                        ),
+                        "error_code": getattr(exc, "code", None) if isinstance(getattr(exc, "code", None), int) else None,
+                        "location": location,
+                        "source_endpoint": {
+                            "host": self._config.get("source", {}).get("host", "<configured>"),
+                            "port": self._config.get("source", {}).get("port", 27017),
+                            "database": self._config.get("source", {}).get("database", "<configured>"),
+                        },
+                        "target_endpoint": {
+                            "host": self._config.get("target", {}).get("host", "<configured>"),
+                            "port": self._config.get("target", {}).get("port", 27017),
+                            "database": self._config.get("target", {}).get("database", "<configured>"),
+                        },
+                        "partial_target_state": getattr(
+                            self._target, "target_modifications", "unknown"
+                        ),
+                        "reason": "MongoDB BSON content validation could not complete.",
+                    }
+                    audit_log(
+                        phase="mongodb_content_validation",
+                        status="failed",
+                        details={
+                            "operation": content_validation["operation"],
+                            "endpoint": content_validation["endpoint"],
+                            "database": content_validation["database"],
+                            "collection": content_validation["collection"],
+                            "source_endpoint": content_validation["source_endpoint"],
+                            "target_endpoint": content_validation["target_endpoint"],
+                            "error_type": type(exc).__name__,
+                            "error_code": content_validation["error_code"],
+                            "location": location,
+                            "partial_target_state": content_validation["partial_target_state"],
+                        },
+                    )
+                result["phases"]["mongodb_content_validation"] = content_validation
+                audit_log(
+                    phase="mongodb_validation_summary",
+                    status=content_validation.get("status", "uncertain"),
+                    details={
+                        "collections": len(content_validation.get("collections", {})),
+                        "mismatches": len(content_validation.get("mismatches", [])),
+                        "status": content_validation.get("status"),
+                        "source_physical_document_reads": sum(
+                            item.get("source_documents_read", 0)
+                            for item in content_validation.get("collections", {}).values()
+                        ),
+                        "target_physical_document_reads": sum(
+                            item.get("target_documents_read", 0)
+                            for item in content_validation.get("collections", {}).values()
+                        ),
+                        "source_unique_documents": sum(
+                            item.get("source_unique_documents", 0)
+                            for item in content_validation.get("collections", {}).values()
+                        ),
+                        "target_unique_documents": sum(
+                            item.get("target_unique_documents", 0)
+                            for item in content_validation.get("collections", {}).values()
+                        ),
+                    },
+                )
+                if content_validation.get("status") != "success":
+                    result["status"] = "failed"
+                    if content_validation.get("exception_class"):
+                        reason = (
+                            f"MongoDB BSON content validation failed during "
+                            f"{content_validation.get('operation', 'comparison')}: "
+                            f"{content_validation['exception_class']} "
+                            f"(code {content_validation.get('error_code') or 'unavailable'}) "
+                            f"at {content_validation.get('location') or 'unknown location'}: "
+                            f"{content_validation.get('error', content_validation.get('reason', 'unknown error'))}."
+                        )
+                    elif content_validation.get("status") == "uncertain":
+                        reason = "MongoDB BSON content validation is uncertain due to TTL activity."
+                    else:
+                        reason = "MongoDB BSON content validation found collection or document mismatches."
+                    self._record_object_failure(
+                        object_failures, all_errors, "mongodb_content_validation", "<migration>", reason
+                    )
+            if mongo_run and not validation.get("checks") and validation.get("status") == "failed" and not object_failures:
+                detail = mongo_validation_failure(self._source, self._target, None, validation.get("mode"), {}, target_engine)
+                self._record_object_failure(object_failures, all_errors, "validation", "<migration>", detail)
             for object_name, check in validation.get("checks", {}).items():
+                if mongo_run and check.get("match") is False:
+                    detail = mongo_validation_failure(
+                        self._source, self._target, object_name, validation.get("mode"), check, target_engine
+                    )
+                    self._record_object_failure(
+                        object_failures, all_errors, "validation", object_name, detail
+                    )
                 precision_check = check.get("precision_data", {})
                 mismatches = precision_check.get("mismatches", [])
                 mismatch_count = precision_check.get("mismatch_count", len(mismatches))
@@ -2746,7 +3113,9 @@ class MigrationOrchestrator:
                         object_failures, all_errors, "data_validation", object_name, detail
                     )
                     failed_objects.add(object_name)
-            if not is_db2 and failed_objects:
+            if mongo_run and result.get("status") == "failed":
+                pass
+            elif not is_db2 and failed_objects:
                 result["status"] = (
                     "partial_success"
                     if validation_objects or (
@@ -2755,6 +3124,8 @@ class MigrationOrchestrator:
                     )
                     else "failed"
                 )
+            elif mongo_run and validation.get("status") in ("mismatch", "failed"):
+                result["status"] = validation["status"]
             elif not is_db2 and all_errors:
                 result["status"] = "partial_success"
             elif not is_db2:
@@ -2763,7 +3134,20 @@ class MigrationOrchestrator:
 
         except Exception as exc:
             safe_error = self._redact_error(exc)
-            if self._config.get("target", {}).get("engine") == "oracle":
+            if isinstance(exc, MongoMigrationError):
+                result["phases"]["mongodb_failure"] = [
+                    self._redact_error(line) for line in str(exc).splitlines()
+                ]
+                preflight = result["phases"].setdefault("mongodb_preflight", {})
+                if preflight.get("status") != "passed":
+                    preflight.update(status="failed", error=safe_error)
+                all_errors.append(safe_error)
+            elif isinstance(exc, MongoConnectionError):
+                result["phases"]["connection_failure"] = [
+                    self._redact_error(line) for line in str(exc).splitlines()
+                ]
+                all_errors.append(safe_error)
+            elif self._config.get("target", {}).get("engine") == "oracle":
                 if not oracle_target_unavailable:
                     self._record_object_failure(
                         object_failures, all_errors, "run_full", "<migration>", exc,
@@ -2786,7 +3170,7 @@ class MigrationOrchestrator:
                         ),
                         "objects": [],
                     }
-            else:
+            elif not mongo_run:
                 traceback.print_exc()
             result["status"] = "failed"
             result["error"] = safe_error
@@ -2795,7 +3179,36 @@ class MigrationOrchestrator:
             if self._notifier is not None:
                 self._notifier.notify({"phase": "run_full", "status": "failed", "details": {"error": safe_error}})
         finally:
-            if self._config.get("target", {}).get("engine") == "oracle":
+            if mongo_run and target_engine == "mongodb":
+                security_plan = getattr(self._target, "_security_plan", None) or {}
+                if security_plan.get("enabled") and "mongodb_security_sync" not in result["phases"]:
+                    result["phases"]["mongodb_security_sync"] = {
+                        "status": "skipped",
+                        "reason": "Security operations were not reached; no user or role changes were applied.",
+                    }
+                finalize_full_sync = getattr(self._target, "finalize_full_sync", None)
+                if callable(finalize_full_sync):
+                    finalize_full_sync(success=result.get("status") == "success")
+                if getattr(self._target, "_full_sync_report", None) is not None:
+                    result["phases"]["full_target_sync"] = self._target._full_sync_report
+                result["phases"]["target_modifications"] = self._target.target_modifications
+                finish_ownership = getattr(self._target, "finish_ownership", None)
+                if callable(finish_ownership):
+                    finish_ownership(
+                        uncertain=bool(getattr(self._target, "_ownership_uncertain", False))
+                    )
+            if ("connection_failure" in result["phases"] or
+                    result["phases"].get("mongodb_preflight", {}).get("status") == "failed"):
+                # MongoDB connection verification precedes target preparation.
+                # Only release endpoint resources, including a mixed-engine peer.
+                for role, connector in (("source", self._source), ("target", self._target)):
+                    try:
+                        connector.close()
+                    except Exception as cleanup_exc:  # noqa: BLE001 - retain the connection error
+                        audit_log(phase="connection_cleanup", status="failed", details={
+                            "role": role, "error_type": type(cleanup_exc).__name__,
+                        })
+            elif self._config.get("target", {}).get("engine") == "oracle":
                 cleanup_failures = False
                 try:
                     if hasattr(self._target, "restore_suspended_triggers"):
@@ -2842,10 +3255,27 @@ class MigrationOrchestrator:
                 result["error"] = "; ".join(result["errors"])
                 if result.get("status") in {"success", "completed"}:
                     result["status"] = "partial_success"
-        audit_log(phase="run_full", status="completed", details={
+        final_audit_details = {
             "status": result.get("status", "unknown"),
             "duration_s": round(end_time - start_time, 2),
-        })
+        }
+        if mongo_run and target_engine == "mongodb":
+            data_summary = result.get("phases", {}).get("data", {})
+            full_summary = result.get("phases", {}).get("full_target_sync", {})
+            preflight_summary = result.get("phases", {}).get("mongodb_preflight", {})
+            final_audit_details.update({
+                "source_documents_read": data_summary.get("documents_read", 0),
+                "target_documents_acknowledged": full_summary.get("documents_loaded", 0),
+                "documents_failed": full_summary.get("documents_failed", 0),
+                "collections_discovered": len(full_summary.get(
+                    "collections_discovered", []
+                )) or preflight_summary.get("collection_count", 0),
+                "target_modifications": result.get("phases", {}).get(
+                    "target_modifications", "unknown"
+                ),
+                "partial_target_state": full_summary.get("partial_target_state", "none"),
+            })
+        audit_log(phase="run_full", status="completed", details=final_audit_details)
         return result
 
     def _resolve_connector_secrets(
@@ -2875,7 +3305,28 @@ class MigrationOrchestrator:
                 self._redaction_secrets.add(endpoint_password)
             return
         if "password_secret" in connection_config:
-            connector_config["password"] = resolver.resolve(connection_config["password_secret"])
+            ref = connection_config["password_secret"]
+            try:
+                if config.get("engine") == "mongodb" and (not isinstance(ref, str) or not ref.strip()):
+                    raise ValueError("password_secret must be a non-empty secret reference")
+                connector_config["password"] = resolver.resolve(ref)
+            except Exception as exc:
+                if config.get("engine") != "mongodb":
+                    raise
+                role = "source" if connector is self._source else "target"
+                provider = config.get("secret_provider", self._config.get("secrets", {}).get("provider", "env"))
+                lookup = ref if isinstance(ref, str) and ref.strip() else "<missing password_secret>"
+                if provider == "env" and lookup == ref:
+                    lookup = f"SECRET_{ref}"
+                error = connection_error(
+                    connector_config, role, "Password secret resolution", exc,
+                    reason=f"Could not resolve {lookup} using provider {provider}.",
+                    resolution="Check the configured secret name, value and provider access.",
+                )
+            else:
+                error = None
+            if error is not None:
+                raise error
         endpoint_password = connector_config.get("password")
         if isinstance(endpoint_password, str) and endpoint_password:
             self._redaction_secrets.add(endpoint_password)
@@ -3097,6 +3548,14 @@ class MigrationOrchestrator:
         )
 
     def run_cdc(self, max_iterations: int | None = None) -> dict[str, Any]:
+
+        source_type = self._config.get("source", {}).get("engine")
+        target_type = self._config.get("target", {}).get("engine")
+        configured_mode = self._config.get("migration", {}).get("mode")
+        requested_mode = configured_mode if configured_mode in {
+            "cdc-incremental", "cdc-continuous"
+        } else ("cdc-incremental" if max_iterations == 1 else "cdc-continuous")
+        reject_mongodb_cdc(requested_mode, source_type, target_type)
 
         run_id = get_run_id()
         set_run_id(run_id)

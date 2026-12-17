@@ -6,8 +6,8 @@ Falls back to plain text output if rich cannot be installed.
 """
 from __future__ import annotations
 
-import time
 import sys
+import time
 from typing import Any
 
 from core.driver_installer import ensure_driver
@@ -52,6 +52,45 @@ _PHASE_LABELS: list[tuple[str, str]] = [
     ("validation",         "Validation"),
 ]
 _PHASE_KEYS = [k for k, _ in _PHASE_LABELS]
+_MONGODB_PHASE_LABELS = [
+    ("connect", "Connect"), ("mongodb_preflight", "MongoDB Preflight"),
+    ("full_target_sync", "MongoDB FULL Preparation"), ("data", "Load BSON Documents"),
+    ("mongodb_metadata_sync", "Indexes and Validators"),
+    ("mongodb_view_sync", "MongoDB Views"), ("mongodb_security_sync", "MongoDB Security"),
+    ("mongodb_content_validation", "BSON Validation"),
+]
+
+
+def _object_column_label(mongodb: bool) -> str:
+    """Use the engine's object terminology in the shared terminal summary."""
+    return "Collection" if mongodb else "Table"
+
+
+def _stats_column_labels(mongodb: bool) -> tuple[str, str, str, str, str]:
+    if mongodb:
+        return (
+            "Collection", "SOURCE documents read", "TARGET acknowledged",
+            "Failed operations", "Rate",
+        )
+    return "Table", "Source", "Migrated", "Failed", "Rate"
+
+
+def _phase_result_state(value: Any) -> str:
+    """Normalize persisted phase results into the terminal checklist states."""
+    if isinstance(value, dict):
+        raw = value.get("status")
+    else:
+        raw = value
+    status = str(raw or "").strip().casefold().replace("-", "_").replace(" ", "_")
+    if status in {"success", "passed", "completed", "complete"}:
+        return "completed"
+    if status in {"disabled", "not_applicable", "notapplicable", "n/a"}:
+        return "not applicable"
+    if status in {"skipped", "skip"}:
+        return "skipped"
+    if status in {"failed", "failure", "error", "blocked", "uncertain", "partial_success", "mismatch"}:
+        return "failed"
+    return "pending"
 
 
 class RichProgressDisplay:
@@ -60,15 +99,17 @@ class RichProgressDisplay:
     update_status() / record_table_stats() — same interface as StatusServer.
     """
 
-    def __init__(self, run_id: str, mode: str) -> None:
+    def __init__(self, run_id: str, mode: str, *, mongodb: bool = False) -> None:
         self._run_id = run_id
         self._mode = mode
+        self._mongodb = mongodb
         self._start_time = time.time()
         self._current_phase = "idle"
         self._progress = 0
         self._errors: list[str] = []
-        self._table_stats: dict[str, dict[str, int]] = {}
+        self._table_stats: dict[str, dict[str, Any]] = {}
         self._phases_done: list[str] = []
+        self._phase_states: dict[str, str] = {}
         self._live: Any = None
         self._console: Any = None
 
@@ -88,6 +129,72 @@ class RichProgressDisplay:
 
     def record_table_stats(self, table: str, source_rows: int, success: int, failure: int) -> None:
         self._table_stats[table] = {"source": source_rows, "success": success, "failure": failure}
+        if self._live and _RICH_AVAILABLE:
+            self._live.update(self._render())
+
+    def apply_mongodb_result(self, result: dict[str, Any]) -> None:
+        """Populate terminal MongoDB totals and phase states from the run result."""
+        phases = result.get("phases", {})
+        if not isinstance(phases, dict):
+            return
+        full_sync = phases.get("full_target_sync", {})
+        if not isinstance(full_sync, dict):
+            full_sync = {}
+        data_phase = phases.get("data", {})
+        data_tables = data_phase.get("tables", {}) if isinstance(data_phase, dict) else {}
+        object_stats = phases.get("mongodb_objects", {})
+        if not isinstance(object_stats, dict):
+            object_stats = {}
+        objects = phases.get("discover", {}).get("objects", [])
+        if not objects:
+            objects = full_sync.get("collections_discovered", [])
+        for name in objects:
+            item = object_stats.get(name, {})
+            outcome = data_tables.get(name, {}) if isinstance(data_tables, dict) else {}
+            if not isinstance(item, dict):
+                item = {}
+            if not isinstance(outcome, dict):
+                outcome = {}
+            source = item.get("documents_read", outcome.get("documents_read", 0)) or 0
+            success = item.get("success", 0) or 0
+            failure = item.get("failure", 0) or 0
+            if str(outcome.get("status", "")).upper() == "FAILED" and not failure:
+                failure = 1
+            self._table_stats[name] = {
+                "source": int(source), "success": int(success), "failure": int(failure),
+                "status": _phase_result_state(outcome),
+            }
+
+        preflight = phases.get("mongodb_preflight", {})
+        preflight_security = preflight.get("security", {}) if isinstance(preflight, dict) else {}
+        security_result = phases.get("mongodb_security_sync")
+        if security_result is None and isinstance(preflight_security, dict):
+            security_result = preflight_security.get("status")
+        security_state = (
+            "not applicable" if security_result is None
+            else _phase_result_state(security_result)
+        )
+        phase_results = {
+            "connect": phases.get("connect"),
+            "mongodb_preflight": preflight,
+            "full_target_sync": full_sync,
+            "data": data_phase,
+            "mongodb_metadata_sync": phases.get("mongodb_metadata_sync"),
+            "mongodb_view_sync": phases.get("mongodb_view_sync"),
+            "mongodb_security_sync": security_result,
+            "mongodb_content_validation": phases.get("mongodb_content_validation"),
+        }
+        self._phase_states = {}
+        run_status = str(result.get("status", "")).casefold()
+        for key, value in phase_results.items():
+            if key == "mongodb_security_sync":
+                self._phase_states[key] = security_state
+            elif value is None:
+                self._phase_states[key] = "pending" if key in {"connect", "mongodb_preflight"} else "skipped"
+            else:
+                self._phase_states[key] = _phase_result_state(value)
+        if run_status in {"success", "completed"}:
+            self._progress = 100
         if self._live and _RICH_AVAILABLE:
             self._live.update(self._render())
 
@@ -178,30 +285,41 @@ class RichProgressDisplay:
         phase_table = Table.grid(padding=(0, 1))
         phase_table.add_column(width=1, no_wrap=True)   # icon col — must be 1 char wide
         phase_table.add_column(no_wrap=True)
-        for key, label in _PHASE_LABELS:
-            done = key in self._phases_done
+        for key, label in (_MONGODB_PHASE_LABELS if self._mongodb else _PHASE_LABELS):
+            state = self._phase_states.get(key)
+            done = state == "completed" if state is not None else key in self._phases_done
             active = self._current_phase.lower().startswith(key) or self._current_phase.lower() == key
-            if done:
+            if state == "completed" or (state is None and done):
                 icon, style = "v", "bold green"
                 lbl_style = "white"
+            elif state == "failed":
+                icon, style, lbl_style = "x", "bold red", "bold red"
+            elif state == "skipped":
+                icon, style, lbl_style = "-", "yellow", "yellow"
+            elif state == "not applicable":
+                icon, style, lbl_style = "○", "dim", "dim"
+            elif state == "pending":
+                icon, style, lbl_style = "…", "dim", "dim"
             elif active:
                 icon, style = ">", "bold cyan"
                 lbl_style = "bold cyan"
             else:
                 icon, style = "-", "dim"
                 lbl_style = "dim"
-            phase_table.add_row(Text(icon, style=style), Text(label, style=lbl_style))
+            status_label = f"  {state.upper()}" if state is not None else ""
+            phase_table.add_row(Text(icon, style=style), Text(label + status_label, style=lbl_style))
         phase_panel = Panel(phase_table, title="[bold]Phases[/bold]",
                             border_style="bright_black", padding=(0, 1))
 
         # ---- Table stats ----
         stats_table = Table(show_header=True, header_style="bold dim", box=None,
                             padding=(0, 1), show_edge=False)
-        stats_table.add_column("Table", style="white", no_wrap=True)
-        stats_table.add_column("Source", justify="right", style="dim")
-        stats_table.add_column("Migrated", justify="right", style="green")
-        stats_table.add_column("Failed", justify="right")
-        stats_table.add_column("Rate", justify="right")
+        labels = _stats_column_labels(self._mongodb)
+        stats_table.add_column(labels[0], style="white", no_wrap=True)
+        stats_table.add_column(labels[1], justify="right", style="dim")
+        stats_table.add_column(labels[2], justify="right", style="green")
+        stats_table.add_column(labels[3], justify="right")
+        stats_table.add_column(labels[4], justify="right")
 
         if self._table_stats:
             for tname, s in self._table_stats.items():
@@ -220,7 +338,7 @@ class RichProgressDisplay:
         else:
             stats_table.add_row("—", "—", "—", "—", "—")
 
-        stats_panel = Panel(stats_table, title="[bold]Table Statistics[/bold]",
+        stats_panel = Panel(stats_table, title="[bold]Collection Statistics[/bold]" if self._mongodb else "[bold]Table Statistics[/bold]",
                             border_style="bright_black", padding=(0, 1))
 
         # ---- Bottom row (two columns) ----
@@ -247,9 +365,13 @@ class RichProgressDisplay:
         summary.add_row("Run ID", self._run_id)
         summary.add_row("Mode", self._mode.upper())
         summary.add_row("Duration", elapsed)
-        summary.add_row("Tables migrated", str(len(self._table_stats)))
-        summary.add_row("Total rows", f"{total_src:,}")
-        summary.add_row("Migrated", f"{total_suc:,}")
+        migrated_count = (
+            sum(item.get("status") == "completed" for item in self._table_stats.values())
+            if self._mongodb else len(self._table_stats)
+        )
+        summary.add_row("Collections migrated" if self._mongodb else "Tables migrated", str(migrated_count))
+        summary.add_row("BSON documents read" if self._mongodb else "Total rows", f"{total_src:,}")
+        summary.add_row("Documents acknowledged" if self._mongodb else "Migrated", f"{total_suc:,}")
         summary.add_row("Failed", f"{total_fail:,}")
         summary.add_row("Success rate", rate)
         summary.add_row("Errors", str(len(self._errors)))
@@ -263,11 +385,15 @@ class RichProgressDisplay:
 # Fallback: no-op display (when rich is unavailable)
 # ---------------------------------------------------------------------------
 class NoopProgressDisplay:
+    def __init__(self, *, mongodb: bool = False) -> None:
+        self._mongodb = mongodb
+
     def update_status(self, phase: str, progress: int, errors: list[str] | None = None) -> None:
         print(f"[{progress:3d}%] {phase}" + (f" ({len(errors)} errors)" if errors else ""))
 
     def record_table_stats(self, table: str, source_rows: int, success: int, failure: int) -> None:
-        print(f"  → {table}: {success}/{source_rows} rows migrated, {failure} failed")
+        unit = "MongoDB documents acknowledged" if self._mongodb else "rows migrated"
+        print(f"  → {table}: {success}/{source_rows} {unit}, {failure} failed")
 
     def prompt(self, message: str) -> str:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -284,8 +410,8 @@ class NoopProgressDisplay:
         pass
 
 
-def create_progress_display(run_id: str, mode: str) -> RichProgressDisplay | NoopProgressDisplay:
+def create_progress_display(run_id: str, mode: str, *, mongodb: bool = False) -> RichProgressDisplay | NoopProgressDisplay:
     """Factory that returns the best available progress display."""
     if _RICH_AVAILABLE:
-        return RichProgressDisplay(run_id, mode)
-    return NoopProgressDisplay()
+        return RichProgressDisplay(run_id, mode, mongodb=mongodb)
+    return NoopProgressDisplay(mongodb=mongodb)

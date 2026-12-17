@@ -229,6 +229,25 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 </body>
 </html>"""
 
+
+def _dashboard_html(*, mongodb: bool = False) -> str:
+    if not mongodb:
+        return _DASHBOARD_HTML
+    dashboard = _DASHBOARD_HTML.replace("Table Statistics", "Collection Statistics")
+    dashboard = dashboard.replace(
+        "<th>Table</th><th>Source</th><th>Migrated</th>",
+        "<th>Collection</th><th>SOURCE documents read</th><th>TARGET acknowledged</th>",
+    )
+    dashboard = dashboard.replace(
+        "'connect','ensure_database','extensions','schemas','custom_types',\n    'create_sequences','create_tables','create_partitions',\n    'data','apply_constraints','row_level_security','advance_sequences',\n    'views','materialized_views','functions','triggers',\n    'comments','grants','validation'",
+        "'connect','mongodb_preflight','full_target_sync','data','mongodb_metadata_sync',\n    'mongodb_view_sync','mongodb_security_sync','mongodb_content_validation'",
+    )
+    dashboard = dashboard.replace(
+        "connect:'Connect', ensure_database:'Ensure Database',\n      extensions:'Extensions', schemas:'Schemas', custom_types:'Custom Types',\n      create_sequences:'Create Sequences', create_tables:'Create Tables',\n      create_partitions:'Create Partitions', data:'Migrate Data',\n      apply_constraints:'Indexes + Constraints', row_level_security:'Row-Level Security',\n      advance_sequences:'Advance Sequences', views:'Views',\n      materialized_views:'Materialized Views', functions:'Functions & Procedures',\n      triggers:'Triggers', comments:'Comments', grants:'Grants', validation:'Validation'",
+        "connect:'Connect', mongodb_preflight:'MongoDB Preflight',\n      full_target_sync:'MongoDB FULL Preparation', data:'Load BSON Documents',\n      mongodb_metadata_sync:'Indexes and Validators', mongodb_view_sync:'MongoDB Views',\n      mongodb_security_sync:'MongoDB Security', mongodb_content_validation:'BSON Validation'",
+    )
+    return dashboard
+
 # ---------------------------------------------------------------------------
 # HTTP Handler
 # ---------------------------------------------------------------------------
@@ -236,7 +255,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 class StatusHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path == "/":
-            body = _DASHBOARD_HTML.encode("utf-8")
+            dashboard = _dashboard_html(mongodb=getattr(self.server, "_mongodb", False))
+            body = dashboard.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -364,10 +384,11 @@ class StatusHandler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 class StatusServer:
-    def __init__(self, host: str = "0.0.0.0", port: int = 8080) -> None:
+    def __init__(self, host: str = "0.0.0.0", port: int = 8080, *, mongodb: bool = False) -> None:
         self._host = host
         self._port = port
         self._server: HTTPServer | None = None
+        self._mongodb = mongodb
 
     # ------------------------------------------------------------------ init
     def start(self) -> None:
@@ -380,6 +401,7 @@ class StatusServer:
         self._server._mode = ""
         self._server._start_time = time.time()
         self._server._reports_dir = "reports"   # served at /reports/
+        self._server._mongodb = self._mongodb
 
     def stop(self) -> None:
         if self._server is not None:

@@ -357,6 +357,7 @@ class UpsertResult:
     failure_count: int = 0
     errors: list[str] = field(default_factory=list)
     failed_items: list[dict[str, Any]] = field(default_factory=list)
+    uncertain_count: int = 0
 
 
 @dataclass

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -11,6 +12,24 @@ from typing import Any
 _run_id: str = uuid.uuid4().hex
 _logger: logging.Logger | None = None
 _stdout_enabled: bool = True   # set to False when rich display takes over
+
+
+def safe_error_text(value: Any, secret_values: Any = ()) -> str:
+    """Redact common credential formats before exposing errors to reports/UI."""
+    raw = str(value)
+    for secret in sorted(
+        {str(item) for item in secret_values if item is not None and str(item)},
+        key=len,
+        reverse=True,
+    ):
+        raw = raw.replace(secret, "<redacted>")
+    text = " ".join(raw.split())
+    text = re.sub(
+        r"(?i)\b(password|passwd|pwd|secret|token|access_key)\s*[:=]\s*[^\s,;]+",
+        r"\1=<redacted>",
+        text,
+    )
+    return re.sub(r"(://[^:/\s]+:)[^@/\s]+@", r"\1<redacted>@", text)
 
 
 def _get_logger() -> logging.Logger:

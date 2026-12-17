@@ -65,7 +65,7 @@ graph TD
     CLI --> MTGT["MSSQLTargetConnector"]
     CLI --> YSRC["MySQLSourceConnector"]
     CLI --> YTGT["MySQLTargetConnector"]
-    CLI --> MG["MongoDB / Cosmos (monolithic)"]
+    CLI --> MG["MongoDB package / Cosmos (monolithic)"]
 
     PSRC & PTGT & MSRC & MTGT & YSRC & YTGT -.implements.-> BASE
     MG -.implements.-> BASE
@@ -76,8 +76,8 @@ graph TD
 | Role | Engines |
 |---|---|
 | Source | `postgresql`, `mysql`, `mssql`, `mongodb` |
-| Target | `postgresql`, `mysql`, `msql`, `mongodb`, `cosmos_mongo` |
-| CDC | `postgresql`, `mysql`, `mssql`, `mongodb`, `cosmos_mongo` |
+| Target | `postgresql`, `mysql`, `mssql`, `mongodb`, `cosmos_mongo` |
+| CDC | `postgresql`, `mysql`, `mssql`, `cosmos_mongo` |
 
 `cosmos_mongo` is a target-only engine; it has no source connector. Source/target dispatch lives in `migration_platform/__main__.py` (`SOURCE_CONNECTORS`, `TARGET_CONNECTORS`); the CDC registry lives in `core/connectors/__init__.py` (`_CDC_ENGINE_MAP`, `create_cdc_engine`).
 
@@ -159,7 +159,7 @@ graph TB
         MSSQL["core/connectors/mssql/"]
         PG["core/connectors/postgresql/"]
         MY["core/connectors/mysql/"]
-        MONGO["core/connectors/mongodb.py<br/>core/connectors/cosmos_mongo.py"]
+        MONGO["core/connectors/mongodb/<br/>core/connectors/cosmos_mongo.py"]
     end
     subgraph L5["Cross-cutting services"]
         MAP["core/schema_mapping/"]
@@ -215,7 +215,7 @@ Migration_platform/
 │   │   ├── base.py              # ABCs + every DTO + validate/quote_identifier
 │   │   ├── __init__.py          # re-exports + _CDC_ENGINE_MAP, create_cdc_engine
 │   │   ├── mssql_partition.py   # DEPRECATED shim -> mssql/_models.py
-│   │   ├── mongodb.py           # monolithic (source+target+CDC in one file)
+│   │   ├── mongodb/             # source, target, disabled legacy CDC, collection operations
 │   │   ├── cosmos_mongo.py      # monolithic (target+CDC)
 │   │   │
 │   │   ├── mssql/
@@ -260,7 +260,7 @@ These are the boundaries the object-module split enforces. Violating them is the
 | `core/connectors/<engine>/source.py` | `base`, engine `objects/*`, engine `_models`/`_schema` | another engine |
 | `core/connectors/<engine>/target.py` | `base`, engine `objects/*`, engine `_models`/`_schema` | another engine |
 | `core/orchestrator.py` | `base` ABCs, `schema_mapping`, `secrets`, `validator`, cross-cutting services | any engine-specific module; any `objects/*` module |
-| `core/connectors/mongodb.py`, `cosmos_mongo.py` | `base`, `retry`, DTOs | engine `objects/*` (they have none) |
+| `core/connectors/mongodb/*`, `cosmos_mongo.py` | `base`, `retry`, DTOs | another engine's modules |
 
 Verified exceptions to the objects rule (documented in the modules themselves): MySQL's `objects/table.py` imports `_mysql_partition_clause` from `objects/partition.py`; MSSQL's `objects/partition.py` imports `_column_ddl` from `objects/table.py`; PostgreSQL's `objects/security.py` uses `objects/sequence.owned_sequences()`.
 
@@ -427,7 +427,21 @@ MySQL is the most structurally different of the three.
 
 ### 6.5 MongoDB and Cosmos DB
 
-`mongodb.py` and `cosmos_mongo.py` are the only **unmodularized** engines: each is a single file containing source/target and/or CDC classes, with no `objects/` package. They are fully registered and live, not dead code. Mongo uses oplog CDC; Cosmos uses change-feed CDC. Neither participates in the object-module layer at all.
+Native MongoDB is modularized under `core/connectors/mongodb/`; source and target delegate collection operations to `objects/collection.py`. Its legacy oplog CDC class remains importable for compatibility but every operation is disabled, and native MongoDB is absent from the active CDC registry. CLI and direct orchestration reject both CDC modes before connections or secret resolution when native MongoDB is either endpoint. Cosmos remains monolithic in `cosmos_mongo.py`; its change-feed CDC path remains available only for combinations that do not use native MongoDB as an endpoint.
+
+Both native endpoints expose `discover_inventory()`. The catalog in `objects/catalog.py` reads the configured database with `list_collections()` and applicable `list_indexes()` calls. It retains BSON collection descriptors, ordered index keys, view pipelines and dependencies. Preflight reuses this inventory for FULL and reports object names, classifications, index counts and copy blockers. System namespaces are excluded. Unsupported collection options and special collections block before target preparation; native views are planned separately from application document collections. Unrelated target objects appear only in the inventory. Collection UUIDs are checked against persistent TARGET ownership evidence for managed objects.
+
+Native MongoDB TARGET ownership is stored in the framework-reserved `_dmt_migration_ownership` collection inside the configured target database. A schema marker binds the ledger to the registered source/target identities and their native collection UUID evidence. Object records store source/target names, ordinary collection type, source/target UUIDs, run ID and operation state (`PENDING_CREATE`, `ACTIVE`, `PENDING_CLEAR`, `PENDING_LOAD`, `PENDING_DROP`, `FAILED`, or `REMOVED`). An acknowledged majority-journaled lock serializes runs. Read-only preflight classifies all source and target collections, verifies UUIDs, identity evidence, types and required permissions before preparation. Untracked same-name target collections and ambiguous history block; target-only collections are independent and preserved. FULL clears documents only from verified managed collections, preserves their collection UUIDs, recreates missing managed collections, and drops only verified obsolete managed collections. Documents are read as `RawBSONDocument` and sent as complete `ReplaceOne` upserts, preserving original BSON bytes and `_id`; the loader counts matched plus upserted operations, including unchanged matches. It never drops a database or the ownership ledger. Pending operations remain journaled for a UUID-verified retry.
+
+Permanent identity is registered explicitly through `--mongodb-register-identity` and `objects/identity.py`. SOURCE and TARGET each contain `_dmt_migration_identity`; TARGET retains `_dmt_migration_ownership`. Generated identity UUIDs, native identity-collection UUIDs, the pair scope and ledger UUID are mirrored in both identities and the ownership marker. Registration alone can write SOURCE metadata; FULL only reads SOURCE, excludes internal collections from application work, and rejects missing/mismatched identity before preparation. Registration uses exclusive native collection creation, conditional activation and the existing ownership lock; partial registration blocks for review. Verified legacy records retain their original scope and journal history with an added marker binding. Standalone and replica-set deployments share this design, independent of application collections, client machine or transient process identity. Empty SOURCE removes only verified obsolete TARGET collections. Independent configured pairs have independent registrations; existing pair bindings are never reassigned automatically. No external registry or control database is introduced. Surviving peer/ledger evidence detects missing metadata, but total loss of historical evidence and exact physical clones may be indistinguishable from new onboarding/original databases respectively. Normal FULL never recreates identity; explicit registration and operator review remain required. Cross-engine ownership behavior is unchanged.
+
+MongoDB FULL requires application writes and competing DDL to be paused for the run; the framework lock serializes migration runs but does not lock application clients. See [MongoDB FULL migration](../mongodb/MONGODB_FULL_MIGRATION.md) for the runbook, permission list and recovery behavior.
+
+MongoDB FULL also plans ordinary collection metadata before destructive work. The catalog preserves ordered native index definitions and supported options, including compound, unique, sparse, partial, TTL, text, hashed, geospatial, wildcard, hidden and collation settings; server-generated `listIndexes` fields are excluded from creation. The TARGET ownership record tracks index definitions created by migration and validator state. Equivalent indexes are retained, missing indexes are added after data loading, and managed obsolete/changed indexes are removed only when their live definitions still match the ledger. Independent indexes remain untouched; untracked conflicts block. Validators are copied with validation level/action and applied after loading using explicit per-write validation bypass only when an existing TARGET validator is present and required privileges have been verified. Default collation and index defaults are creation-time options; mismatches on existing collections block rather than trigger collection recreation. Metadata is rediscovered and compared after synchronization. TTL indexes may expire documents during FULL, so reports qualify exact count validation.
+
+MongoDB views have a separate read-only definition path; view results are never included in the collection data copy. Preflight resolves `viewOn` and supported aggregation references through `$lookup`, `$graphLookup`, `$unionWith`, nested pipelines and `$facet`, verifies BSON definitions and collation compatibility, and orders view application by dependency. A durable versioned ledger entry records view operation intent and last verified definitions because MongoDB does not expose view UUIDs. New views are created after collection loading; managed definitions are updated with `collMod` where supported, and obsolete views are removed before obsolete managed collections. An independent target view depending on a managed view planned for update/removal or a managed collection planned for removal blocks. Untracked same-name target views are never adopted; a live definition mismatch is ambiguous and blocks destructive reconciliation. Identical external drop/recreation cannot be distinguished from the prior view, so competing DDL must remain paused during FULL.
+
+Opt-in MongoDB user/custom-role synchronization is bounded by an explicit SOURCE allowlist, complete native discovery, registered database-pair identity, ledger ownership, cross-authentication-database dependency checks and preflight permissions. The selected names remain deletion approvals after SOURCE removal; clearing an allowlist entry never authorizes deletion. FULL journals native `dropUser`/`dropRole` intent and result, drops users before roles and role dependants before their dependencies, protects administrative/migration and independent principals, and validates post-run absence and independent-principal preservation. Existing managed TARGET passwords are retained; SOURCE hashes are not read. Security commands require verified TARGET TLS. Pause application writes, competing DDL and administrative security changes during the run; the migration lock serializes migrations only. Custom roles have no native durable UUID, so an identical external drop/recreation cannot be distinguished.
 
 ---
 
@@ -991,9 +1005,16 @@ Both source queries resolve the constraint name **per table**, not by name alone
 - PostgreSQL joins `pg_constraint` on `conrelid = to_regclass(quote_ident(schema) || '.' || quote_ident(table))` with `contype = 'p'`.
 - MSSQL joins `KEY_COLUMN_USAGE` on `CONSTRAINT_NAME` **and** `CONSTRAINT_SCHEMA` **and** `TABLE_NAME`, and orders by `ORDINAL_POSITION`.
 
-### 14.4 Not verified live
+### 14.4 Other scenarios not verified live
 
-MongoDB and Cosmos DB have not been exercised against a live endpoint in this phase. MySQL-to-MySQL DEFINER rewriting, event migration and the reconciliation path have unit coverage but no recorded live local-to-local run.
+MongoDB-to-MongoDB local-to-local FULL was live-tested on MongoDB 9.0.8 with
+the exact BSON validation and successful results recorded in
+`docs/mongodb/MONGODB_E2E_TESTING.md` (run
+`fc2e2389c569443b888616876d92d6a0`, executed with package version 0.5.0).
+MongoDB cloud deployment flows and Cosmos DB have no live acceptance evidence;
+native MongoDB CDC and cross-engine migration are unsupported. MySQL-to-MySQL
+DEFINER rewriting, event migration and the reconciliation path have unit
+coverage but no recorded live local-to-local run.
 
 ---
 
@@ -1004,13 +1025,13 @@ Legend: **Y** = supported with a dedicated module · **P** = partial / narrower 
 | Object | MSSQL | PostgreSQL | MySQL | MongoDB | Cosmos |
 |---|---|---|---|---|---|
 | Tables | Y | Y | Y | Y | Y |
-| Views | Y | Y | Y | — | — |
+| Views | Y | Y | Y | P (discovery only) | — |
 | Materialized views | — | Y | — | — | — |
 | Functions / procedures | Y | Y | Y | — | — |
 | Triggers | Y | Y | Y | — | — |
 | Sequences | Y | Y | — (`AUTO_INCREMENT`) | — | — |
 | Identity / auto-increment | Y | Y | Y | — | — |
-| Indexes | Y | Y | Y | Y | Y |
+| Indexes | Y | Y | Y | P (discovery only) | Y |
 | Unique constraints | Y | Y | Y | — | — |
 | Foreign keys | Y | Y | Y | — | — |
 | CHECK constraints | Y | Y | Y | — | — |
@@ -1027,7 +1048,7 @@ Legend: **Y** = supported with a dedicated module · **P** = partial / narrower 
 | Role memberships | Y | — | — | — | — |
 | Grants | Y | Y | Y | — | — |
 | Full migration mode | Y | Y | Y | Y | Y (target) |
-| CDC mode | Y (dbo only) | Y | Y | Y | Y |
+| CDC mode | Y (dbo only) | Y | Y | **N (FULL only)** | Y |
 
 **Per-engine granularity (engine -> roles):**
 
@@ -1036,7 +1057,7 @@ Legend: **Y** = supported with a dedicated module · **P** = partial / narrower 
 | `postgresql` | yes | yes | yes |
 | `mysql` | yes | yes | yes |
 | `mssql` | yes | yes | yes |
-| `mongodb` | yes | yes | yes |
+| `mongodb` | yes | yes | no (legacy class import only) |
 | `cosmos_mongo` | **no** | yes | yes |
 
 More detail lives in the per-engine matrices: `docs/mssql/MSSQL_OBJECT_SUPPORT_MATRIX.md`, `docs/postgresql/POSTGRESQL_OBJECT_SUPPORT_MATRIX.md`, `docs/mysql/MYSQL_OBJECT_SUPPORT_MATRIX.md`.
@@ -1052,7 +1073,7 @@ The concrete worked example is the MongoDB and Cosmos CDC engines, and the `SOUR
 1. **Create the package** `core/connectors/<engine>/` with `__init__.py`, `_models.py`, `source.py`, `target.py`, `cdc.py`.
 2. **Implement the source** against `SourceConnector`: `connect`, `list_objects`, `get_object_count`, `export_full`, `get_schema`. Do not reimplement the base-class no-op listers unless the engine genuinely has the concept.
 3. **Implement the target** against `TargetConnector`: `connect`, `ensure_database_exists`, `create_object_if_missing`, `upsert_batch`, `delete`, `get_object_count`, `export_full`.
-4. **Add object modules** for each object category the engine supports, per [§17](#17-how-to-add-a-new-database-object-module). A minimal engine can be a single file like `mongodb.py`.
+4. **Add object modules** for each object category the engine supports, per [§17](#17-how-to-add-a-new-database-object-module).
 5. **Add the CDC engine** implementing `CDCEngine` (`start`, `poll_changes`, `apply`, `checkpoint`; plus `cleanup` if your engine allocates a durable resource such as a replication slot).
 6. **Register it.** Source/target in `migration_platform/__main__.py`:
    ```python
@@ -1160,7 +1181,7 @@ Recorded honestly. None of these are implemented, and none should be described a
 | **No user/role migration for PostgreSQL** | `postgresql/objects/security.py` | deliberate: server logins are out of scope; roles are created on demand as grantees |
 | **No roles, memberships, or RLS for MySQL** | `mysql/objects/security.py` | MySQL `get_capabilities()` reports explicit reasons |
 | **No rollback of renamed/removed source objects** | orchestrator | only additive behaviour |
-| **MongoDB / Cosmos not object-modularized** | `mongodb.py`, `cosmos_mongo.py` | single-file engines; no `objects/` layer, no per-object modules |
+| **Cosmos not object-modularized** | `cosmos_mongo.py` | single-file engine; no `objects/` layer |
 
 ### 19.2 Dead / inert code and configuration
 
@@ -1218,6 +1239,27 @@ These are the seams the architecture deliberately leaves. They are **extension p
 ---
 
 ## Appendix: Document Conventions
+
+### MongoDB FULL validation and recovery (Tasks 5–13)
+
+MongoDB-to-MongoDB FULL uses connector-native collection inventory checks and
+bounded `_id` batches for raw BSON content comparison. It records document
+counts and compares BSON type/value/structure without putting application
+documents in reports. Metadata, view, security and collection ownership
+validation use native catalog definitions and the target ownership ledger.
+TTL activity is reported as uncertain. The process requires application writes
+and competing DDL to be paused because MongoDB standalone endpoints do not
+provide a cross-database snapshot for this flow.
+
+The ownership ledger journals operations before destructive changes. A normal
+rerun revalidates endpoint scope and collection UUIDs and retries only the
+remaining verified work. Active/uncertain locks are not taken over
+automatically; an operator must inspect the audit/report and ledger first.
+There is no whole-migration rollback or atomicity claim. See
+`docs/mongodb/MONGODB_FULL_MIGRATION.md` for detailed operation and recovery
+semantics. The manual acceptance steps, Tasks 1–13 traceability matrix,
+known-limitations classifications and final acceptance checklist are in
+`docs/mongodb/MONGODB_E2E_TESTING.md`.
 
 - **Location:** `docs/architecture/platform_architecture.md`
 - **Applies to:** branch `feature/platform-architecture` at commit `7322a20`

@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 import yaml
@@ -238,10 +239,13 @@ class TestCompatibilityMatrixYAML:
         assert e is not None, "MySQL 8.0 local->local TESTED entry missing"
         assert e["status"] == "TESTED"
 
-        # MongoDB UNVERIFIED
-        e = find_entry("mongodb", "7.0", "7.0", "local", "local", "local_to_local")
-        assert e is not None, "MongoDB UNVERIFIED entry missing"
-        assert e["status"] == "UNVERIFIED"
+        # MongoDB 9.0.8 local -> local FULL has recorded E2E evidence.
+        e = find_entry(
+            "mongodb", "9.0.8", "9.0.8", "local", "local", "local_to_local"
+        )
+        assert e is not None, "MongoDB 9.0.8 local->local TESTED entry missing"
+        assert e["status"] == "TESTED"
+        assert e["validation_level"] == "e2e"
 
 
 class TestGenerator:
@@ -435,22 +439,40 @@ class TestMatrixCompleteness:
                 assert e["validation_level"] == "documented", f"MySQL entry {e['flow']} validation_level should be documented"
                 assert "historical E2E evidence is not currently recorded" in e["evidence"], f"MySQL entry {e['flow']} evidence should mention historical evidence"
 
-    def test_mongodb_all_unverified(self):
+    def test_mongodb_only_recorded_local_full_flow_is_tested(self):
         with YAML_PATH.open("r", encoding="utf-8") as f:
             data = yaml.safe_load(f)
 
         entries = data["compatibility_matrix"]["entries"]
-        mongo_entries = [e for e in entries if e["engine"] in {"mongodb", "cosmosdb"}]
+        mongo_entries = [e for e in entries if e["engine"] == "mongodb"]
+        cosmos_entries = [e for e in entries if e["engine"] == "cosmosdb"]
 
-        for e in mongo_entries:
-            assert e["status"] == "UNVERIFIED", f"MongoDB/Cosmos entry {e['flow']} should be UNVERIFIED"
+        assert len(mongo_entries) == 3
+        local_full = next(e for e in mongo_entries if e["flow"] == "local_to_local")
+        assert local_full["source_version"] == "9.0.8"
+        assert local_full["target_version"] == "9.0.8"
+        assert local_full["status"] == "TESTED"
+        assert local_full["validation_level"] == "e2e"
+        for entry in mongo_entries:
+            if entry is not local_full:
+                assert entry["status"] == "UNVERIFIED", (
+                    f"MongoDB {entry['flow']} should remain UNVERIFIED"
+                )
+        assert cosmos_entries
+        assert all(entry["status"] == "UNVERIFIED" for entry in cosmos_entries)
 
 
 class TestRuntimeComponents:
     """Tests for the runtime.components section of the compatibility matrix."""
 
-    ALLOWED_STATUSES = {"TESTED", "SUPPORTED", "UNVERIFIED"}
-    REQUIRED_FIELDS = ["component", "version", "status", "evidence", "notes"]
+    ALLOWED_STATUSES: ClassVar[set[str]] = {"TESTED", "SUPPORTED", "UNVERIFIED"}
+    REQUIRED_FIELDS: ClassVar[list[str]] = [
+        "component",
+        "version",
+        "status",
+        "evidence",
+        "notes",
+    ]
 
     def _get_components(self):
         with YAML_PATH.open("r", encoding="utf-8") as f:
@@ -530,10 +552,14 @@ class TestRuntimeComponents:
         mysql = next(c for c in components if c["component"] == "mysql-connector-python")
         assert mysql["status"] == "TESTED", f"mysql-connector-python should be TESTED, got {mysql['status']}"
 
-    def test_pymongo_is_supported(self):
+    def test_pymongo_tested_version_matches_live_mongodb_evidence(self):
         components = self._get_components()
         mongo = next(c for c in components if c["component"] == "pymongo")
-        assert mongo["status"] == "SUPPORTED", f"pymongo should be SUPPORTED, got {mongo['status']}"
+        assert mongo["status"] == "TESTED", (
+            f"pymongo should be TESTED, got {mongo['status']}"
+        )
+        assert mongo["version"] == "4.15.4"
+        assert "fc2e2389c569443b888616876d92d6a0" in mongo["evidence"]
 
 
 if __name__ == "__main__":
