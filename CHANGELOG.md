@@ -51,6 +51,46 @@ The application version is defined by the `version` field in `pyproject.toml`.
 - Unit tests: 1269 passed, 0 failed as of the 0.4.0 release. No known
   pre-existing failures remain in the current baseline.
 
+## [0.6.0] - 2026-12-17
+
+### Added
+
+- **MongoDB-to-MongoDB FULL migration.** Added native MongoDB source and target
+  connectors and FULL orchestration for supported ordinary collections, preserving
+  BSON documents and `_id` values, validating exact BSON content, and reconciling
+  repeat runs and selected deletions with target ownership safeguards.
+- **MongoDB catalog and metadata synchronization.** Added preflight and support for
+  the implemented indexes, collection validators and options, dependency-planned
+  views, and explicitly selected users and custom roles, with fail-closed handling
+  for unsupported or ambiguous states.
+- **MongoDB identity, provenance, and recovery safeguards.** Added durable source and
+  target identity registration, ownership tracking, migration locks, protected
+  recovery inspection and operator-confirmed recovery, and pair isolation.
+- **MongoDB CLI, reporting, and documentation.** Registered the `mongodb` engine,
+  added migration and recovery reporting, and documented setup, permissions,
+  supported behavior, acceptance procedures, and operational boundaries.
+
+### Documentation
+
+- Added the MongoDB FULL migration runbook, manual E2E guide, identity correction
+  report, and `config/mongodb_local_to_local.yaml` example. Updated the compatibility
+  matrix YAML and its authored Markdown reference while preserving the existing
+  generator output workflow.
+
+### Notes
+
+- Recorded live acceptance run `fc2e2389c569443b888616876d92d6a0` exercised MongoDB
+  9.0.8 local-to-local FULL with application package **0.5.0**, PyMongo 4.15.4, and
+  Python 3.13.4: six collections, eight documents, exact BSON equality, and zero
+  failures. This is historical 0.5.0 evidence, not acceptance performed on 0.6.0.
+- Additional MongoDB acceptance evidence and its boundaries are recorded in
+  `docs/mongodb/MONGODB_E2E_TESTING.md` and
+  `docs/mongodb/MONGODB_FULL_MIGRATION.md`. It does not establish cloud or
+  cross-engine support, MongoDB CDC/incremental support, or unconditional production
+  readiness.
+- Previous GitHub CI failures remain unresolved at release preparation; CI is not
+  represented as green. See the release validation results before deciding readiness.
+
 ## [0.5.0] - 2026-11-27
 
 ### Added

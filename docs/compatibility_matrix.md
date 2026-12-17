@@ -39,7 +39,7 @@ combination has been executed.**
 
 | Item | Required minimum | Supported | Tested | Install source | Validation command | Notes |
 |---|---|---|---|---|---|---|
-| Migration Platform | — | — | **0.2.0** | `pyproject.toml` `[project] version` | `python -m migration_platform --version` | Current release, tag `v0.2.0` |
+| Migration Platform | — | — | **0.6.0** | `pyproject.toml` `[project] version` | `python -m migration_platform --version` | Prepared release; tag pending approval |
 | Python | **3.11** | 3.11 – 3.12 | **3.12.6** (local), **3.11** (CI, Docker) | `pyproject.toml` `requires-python = ">=3.11"` | `python --version` | Re-checked at startup by `core/preflight.py` |
 
 Python 3.13+ remains **UNVERIFIED for general platform support** because there
