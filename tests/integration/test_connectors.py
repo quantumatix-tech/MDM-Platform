@@ -3,13 +3,13 @@ from __future__ import annotations
 import pytest
 
 from core.connectors.base import (
-    Schema,
     Column,
+    Schema,
 )
-from core.connectors.postgresql import PostgresSourceConnector, PostgresTargetConnector
-from core.connectors.mongodb import MongoSourceConnector, MongoTargetConnector, MongoCDCEngine
-from core.connectors.mysql import MySQLSourceConnector
+from core.connectors.mongodb import MongoCDCEngine, MongoSourceConnector, MongoTargetConnector
 from core.connectors.mssql import MSSQLSourceConnector, MSSQLTargetConnector
+from core.connectors.mysql import MySQLSourceConnector
+from core.connectors.postgresql import PostgresSourceConnector, PostgresTargetConnector
 from core.validator import Validator
 
 
@@ -123,15 +123,13 @@ class TestMongoFullMigration:
         username = os.environ.get("MONGODB_TEST_USERNAME")
         password = os.environ.get("MONGODB_TEST_PASSWORD")
         if bool(username) != bool(password):
-            raise ValueError(
-                "Set both MONGODB_TEST_USERNAME and MONGODB_TEST_PASSWORD, or neither"
-            )
+            raise ValueError("Set both MONGODB_TEST_USERNAME and MONGODB_TEST_PASSWORD, or neither")
         if username:
             config["username"] = username
             config["password"] = password
-            config["auth_source"] = os.environ.get(
-                "MONGODB_TEST_AUTH_SOURCE", "admin"
-            ).strip() or "admin"
+            config["auth_source"] = (
+                os.environ.get("MONGODB_TEST_AUTH_SOURCE", "admin").strip() or "admin"
+            )
         ca_cert = os.environ.get("MONGODB_TEST_CA_CERT")
         if ca_cert:
             if not tls:
@@ -181,9 +179,10 @@ class TestMongoFullMigration:
             client.admin.command("ping")
             # Query only the two generated databases so a least-privilege test
             # user does not need the cluster-wide listDatabases privilege.
-            if client[source_name].list_collection_names() or client[
-                target_name
-            ].list_collection_names():
+            if (
+                client[source_name].list_collection_names()
+                or client[target_name].list_collection_names()
+            ):
                 raise AssertionError("Generated MongoDB test database name already exists")
             created = True
 
@@ -220,9 +219,7 @@ class TestMongoFullMigration:
             )
             target_db.create_collection("independent_target")
             owned_collections[target_name].add("independent_target")
-            target_db.independent_target.insert_one(
-                {"_id": "preserve-this", "owner": "target"}
-            )
+            target_db.independent_target.insert_one({"_id": "preserve-this", "owner": "target"})
             yield {
                 "client": client,
                 "source": source_config,
@@ -271,7 +268,6 @@ class TestMongoFullMigration:
 
     @staticmethod
     def _run_full(source_config, target_config):
-        from core.connectors.mongodb import MongoSourceConnector, MongoTargetConnector
         from core.orchestrator import MigrationOrchestrator
 
         config = {
@@ -290,7 +286,6 @@ class TestMongoFullMigration:
     ):
         from bson import BSON, Decimal128, ObjectId
 
-        from core.connectors.mongodb import MongoSourceConnector, MongoTargetConnector
         from core.connectors.mongodb.objects import provenance
         from core.connectors.mongodb.objects.identity import register_pair
 
@@ -342,16 +337,10 @@ class TestMongoFullMigration:
         assert target_db.documents.count_documents({}) == 2
 
         def encoded_documents(collection):
-            return sorted(
-                BSON.encode(document) for document in collection.find().sort("_id", 1)
-            )
+            return sorted(BSON.encode(document) for document in collection.find().sort("_id", 1))
 
-        assert encoded_documents(source_db.documents) == encoded_documents(
-            target_db.documents
-        )
-        assert "tenant_amount_idx" in {
-            item["name"] for item in target_db.documents.list_indexes()
-        }
+        assert encoded_documents(source_db.documents) == encoded_documents(target_db.documents)
+        assert "tenant_amount_idx" in {item["name"] for item in target_db.documents.list_indexes()}
         assert target_db.independent_target.find_one({"_id": "preserve-this"}) == {
             "_id": "preserve-this",
             "owner": "target",
@@ -382,28 +371,20 @@ class TestMongoFullMigration:
         assert second_run["status"] == "success", second_run
         assert source_db.documents.count_documents({}) == 2
         assert target_db.documents.count_documents({}) == 2
-        assert target_db.documents.count_documents(
-            {"_id": pair["source_ids"][1]}
-        ) == 0
-        assert encoded_documents(source_db.documents) == encoded_documents(
-            target_db.documents
-        )
+        assert target_db.documents.count_documents({"_id": pair["source_ids"][1]}) == 0
+        assert encoded_documents(source_db.documents) == encoded_documents(target_db.documents)
         assert target_db.independent_target.find_one({"_id": "preserve-this"}) == {
             "_id": "preserve-this",
             "owner": "target",
         }
 
-        lock = target_db[provenance.METADATA_COLLECTION].find_one(
-            {"_id": provenance.LOCK_ID}
-        )
+        lock = target_db[provenance.METADATA_COLLECTION].find_one({"_id": provenance.LOCK_ID})
         assert lock["state"] == "RELEASED"
 
     def test_cdc_is_explicitly_disabled(self):
         from uuid import uuid4
 
-        cdc = MongoCDCEngine(
-            self._connection_config(f"dmt_it_cdc_{uuid4().hex}")
-        )
+        cdc = MongoCDCEngine(self._connection_config(f"dmt_it_cdc_{uuid4().hex}"))
         with pytest.raises(RuntimeError, match="FULL migration only"):
             cdc.connect()
 
